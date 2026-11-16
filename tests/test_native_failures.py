@@ -96,3 +96,33 @@ class NativeFailures(unittest.TestCase):
                 [str(executable), str(DIRECTORY / "librptadv_codec_opus.so")],
                 check=True,
             )
+
+    def test_ilbc_provenance_native_call_and_allocation_guards(self):
+        """Guard real native units, first use, retries and post-advance failures."""
+        include = os.environ.get(
+            "RPTADV_CODEC_ILBC_INCLUDE",
+            str(Path(os.environ["RPTADV_CODEC_BACKEND_LIBDIR"]).parent / "include"),
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
+            executable = Path(directory) / "ilbc-provenance-smoke"
+            subprocess.run(
+                [
+                    *shlex.split(os.environ.get("CC", "cc")),
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-I" + str(ROOT / "include"),
+                    "-I" + include,
+                    str(ROOT / "tests/ilbc_provenance_smoke.c"),
+                    "-Wl,--export-dynamic",
+                    "-ldl",
+                    "-o",
+                    str(executable),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [str(executable), str(DIRECTORY / "librptadv_codec_ilbc.so")],
+                check=True,
+            )

@@ -1,6 +1,6 @@
 //! IAX-compatible signed PCM: big-endian 8 kHz and little-endian 16 kHz.
 //! Serialization is the only implementation here; no DSP or conversion occurs.
-use rptadv_codec_contract::{Config, Descriptor, Mode, Profile, Status};
+use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
 use rptadv_codec_provider::Backend;
 use std::mem::size_of;
 
@@ -75,6 +75,18 @@ impl Backend for Pcm {
             }) / 32768.0;
         }
         Ok(packet.len() / 2)
+    }
+    // PCM serialization has no recovery branch; every accepted word supplies one sample.
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        Ok(usize::from(!packet.is_empty()))
+    }
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        rptadv_codec_provider::decode_packet(self, packet, out, spans)
     }
     fn reset(&mut self) -> Result<(), Status> {
         Ok(())

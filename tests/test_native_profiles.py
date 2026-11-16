@@ -469,3 +469,285 @@ class NativeProfiles(ProviderHarness):
         )
         self.assertEqual(count.value, 2880)
         self.assertTrue(library)
+
+
+class DecodeSpan(c.Structure):
+    """Caller-owned codec-unit origin, independent of sample amplitude."""
+
+    _fields_ = [
+        ("offset_frames", c.c_uint32),
+        ("frame_count", c.c_uint32),
+        ("origin", c.c_uint32),
+    ]
+
+
+class DecodeResult(c.Structure):
+    """Sized, bounded result with independent PCM and metadata requirements."""
+
+    _fields_ = [
+        ("struct_size", c.c_uint32),
+        ("reserved", c.c_uint32),
+        ("frames", c.c_size_t),
+        ("span_count", c.c_size_t),
+        ("required_pcm_capacity", c.c_size_t),
+        ("required_span_capacity", c.c_size_t),
+    ]
+
+
+Provenance = c.CFUNCTYPE(
+    c.c_int32,
+    c.c_void_p,
+    c.c_void_p,
+    c.c_size_t,
+    c.c_void_p,
+    c.c_size_t,
+    c.c_void_p,
+    c.c_size_t,
+    c.POINTER(DecodeResult),
+)
+
+
+class ProvenanceDescriptor(c.Structure):
+    """Append-only extension; the existing Descriptor remains an old consumer."""
+
+    _fields_ = Descriptor._fields_ + [("decode_with_provenance", Provenance)]
+
+
+class NativeProvenance(ProviderHarness):
+    def provenance_api(self, backend, profile, frames, mode=0):
+        library, old, handles = self.api(backend, profile, frames, mode)
+        self.assertGreaterEqual(old.struct_size, c.sizeof(ProvenanceDescriptor))
+        library.rptadv_codec_descriptor_v1.restype = c.POINTER(ProvenanceDescriptor)
+        api = library.rptadv_codec_descriptor_v1().contents
+        self.assertTrue(api.decode_with_provenance)
+        return library, api, handles
+
+    def test_provenance_support_probe_is_explicit_for_each_profile(self):
+        supported = {1, 2, 3, 5, 7, 11, 12, 13, 14}
+        for backend, profile, frames, _, mode, _ in PROFILES:
+            with self.subTest(profile=profile, mode=mode):
+                _, api, (_, decoder) = self.provenance_api(
+                    backend, profile, frames, mode
+                )
+                result = DecodeResult(struct_size=c.sizeof(DecodeResult))
+                self.assertEqual(
+                    api.decode_with_provenance(
+                        decoder, None, 0, None, 0, None, 0, c.byref(result)
+                    ),
+                    0 if profile in supported else 4,
+                )
+                self.assertEqual(
+                    (
+                        result.frames,
+                        result.span_count,
+                        result.required_pcm_capacity,
+                        result.required_span_capacity,
+                        result.reserved,
+                    ),
+                    (0, 0, 0, 0, 0),
+                )
+
+    def test_ilbc_mixed_units_match_native_pcm_and_subsequent_history(self):
+        native = c.CDLL("librptadv_ilbc2.so.2")
+        native.WebRtcIlbcfix_DecoderCreate.argtypes = [c.POINTER(c.c_void_p)]
+        native.WebRtcIlbcfix_DecoderInit.argtypes = [c.c_void_p, c.c_int16]
+        native.WebRtcIlbcfix_DecoderFree.argtypes = [c.c_void_p]
+        native.WebRtcIlbcfix_Decode.argtypes = [
+            c.c_void_p,
+            c.c_void_p,
+            c.c_int16,
+            c.c_void_p,
+            c.POINTER(c.c_int16),
+        ]
+        for mode, frames, size, index, shift, mask in [
+            (20, 160, 38, 2, 2, 3),
+            (30, 240, 50, 5, 5, 7),
+        ]:
+            for mutation in ("start", "final"):
+                for origins in ([0, 1], [1, 0], [0, 1, 0], [1, 1, 1], [1] * 6):
+                    with self.subTest(mode=mode, mutation=mutation, origins=origins):
+                        _, api, (encoder, decoder) = self.provenance_api(
+                            "ilbc", 11, frames, mode
+                        )
+                        reference = c.c_void_p()
+                        self.assertEqual(
+                            native.WebRtcIlbcfix_DecoderCreate(c.byref(reference)), 0
+                        )
+                        self.addCleanup(native.WebRtcIlbcfix_DecoderFree, reference)
+                        self.assertEqual(
+                            native.WebRtcIlbcfix_DecoderInit(reference, mode), 0
+                        )
+                        speech = (c.c_float * frames)(
+                            *(0.2 * math.sin(i * 0.17) for i in range(frames))
+                        )
+                        good = (c.c_uint8 * size)()
+                        encoded = Encoded(struct_size=c.sizeof(Encoded))
+                        self.assertEqual(
+                            api.encode(
+                                encoder, speech, frames, good, size, 0, c.byref(encoded)
+                            ),
+                            0,
+                        )
+                        bad = bytearray(good)
+                        if mutation == "start":
+                            bad[index] &= ~(mask << shift)
+                        else:
+                            bad[-1] |= 1
+                        units = [
+                            bytes(good) if origin == 0 else bytes(bad)
+                            for origin in origins
+                        ]
+                        pcm = (c.c_float * (len(units) * frames))()
+                        spans = (DecodeSpan * len(units))()
+                        result = DecodeResult(struct_size=c.sizeof(DecodeResult))
+                        payload = b"".join(units)
+                        packet = (c.c_uint8 * len(payload)).from_buffer_copy(payload)
+                        # Both preflight failures must leave the reference state equivalent.
+                        for pcm_capacity, span_capacity in [
+                            (len(pcm) - 1, len(spans)),
+                            (len(pcm), len(spans) - 1),
+                        ]:
+                            self.assertEqual(
+                                api.decode_with_provenance(
+                                    decoder,
+                                    packet,
+                                    len(packet),
+                                    pcm,
+                                    pcm_capacity,
+                                    spans,
+                                    span_capacity,
+                                    c.byref(result),
+                                ),
+                                2,
+                            )
+                            self.assertEqual((result.frames, result.span_count), (0, 0))
+                            self.assertEqual(
+                                (
+                                    result.required_pcm_capacity,
+                                    result.required_span_capacity,
+                                ),
+                                (len(pcm), len(units)),
+                            )
+                        # Then ordinary valid speech and silence characterize post-recovery history.
+                        silence = (c.c_float * frames)()
+                        quiet = (c.c_uint8 * size)()
+                        self.assertEqual(
+                            api.encode(
+                                encoder,
+                                silence,
+                                frames,
+                                quiet,
+                                size,
+                                0,
+                                c.byref(encoded),
+                            ),
+                            0,
+                        )
+                        for sequence, expected_origins in [
+                            (units, origins),
+                            ([bytes(good)], [0]),
+                            ([bytes(quiet)], [0]),
+                        ]:
+                            payload = b"".join(sequence)
+                            packet = (c.c_uint8 * len(payload)).from_buffer_copy(
+                                payload
+                            )
+                            self.assertEqual(
+                                api.decode_with_provenance(
+                                    decoder,
+                                    packet,
+                                    len(packet),
+                                    pcm,
+                                    len(pcm),
+                                    spans,
+                                    len(spans),
+                                    c.byref(result),
+                                ),
+                                0,
+                            )
+                            expanded = []
+                            for span in spans[: result.span_count]:
+                                self.assertEqual(
+                                    span.offset_frames, len(expanded) * frames
+                                )
+                                self.assertEqual(span.frame_count % frames, 0)
+                                expanded.extend(
+                                    [span.origin] * (span.frame_count // frames)
+                                )
+                            self.assertEqual(expanded, expected_origins)
+                            expected = []
+                            for unit in sequence:
+                                wire = (c.c_int16 * (size // 2)).from_buffer_copy(unit)
+                                linear = (c.c_int16 * frames)()
+                                speech_type = c.c_int16()
+                                self.assertEqual(
+                                    native.WebRtcIlbcfix_Decode(
+                                        reference,
+                                        wire,
+                                        size,
+                                        linear,
+                                        c.byref(speech_type),
+                                    ),
+                                    frames,
+                                )
+                                expected.extend(x / 32768.0 for x in linear)
+                            self.assertEqual(result.frames, len(expected))
+                            self.assertEqual(list(pcm[: result.frames]), expected)
+
+    def test_provenance_pointer_record_and_count_validation_is_preflight(self):
+        _, api, (encoder, decoder) = self.provenance_api("g711", 1, 160)
+        packet = (c.c_uint8 * 160)(*([255] * 160))
+        pcm = (c.c_float * 160)(*([0.75] * 160))
+        spans = (DecodeSpan * 1)()
+        for context, wire, size, output, capacity, metadata, metadata_capacity in [
+            (None, packet, 160, pcm, 160, spans, 1),
+            (c.c_void_p(1), packet, 160, pcm, 160, spans, 1),
+            (encoder, packet, 160, pcm, 160, spans, 1),
+            (decoder, None, 160, pcm, 160, spans, 1),
+            (decoder, packet, 65504, pcm, 160, spans, 1),
+            (decoder, packet, 160, None, 160, spans, 1),
+            (decoder, packet, 160, c.c_void_p(1), 160, spans, 1),
+            (decoder, packet, 160, pcm, 2**63, spans, 1),
+            (decoder, packet, 160, pcm, 160, None, 1),
+            (decoder, packet, 160, pcm, 160, c.c_void_p(1), 1),
+            (decoder, packet, 160, pcm, 160, spans, 2**63),
+        ]:
+            result = DecodeResult(struct_size=c.sizeof(DecodeResult))
+            self.assertEqual(
+                api.decode_with_provenance(
+                    context,
+                    wire,
+                    size,
+                    output,
+                    capacity,
+                    metadata,
+                    metadata_capacity,
+                    c.byref(result),
+                ),
+                3,
+            )
+            self.assertEqual((result.frames, result.span_count), (0, 0))
+            self.assertEqual(list(pcm), [0.75] * 160)
+        for result in [
+            None,
+            c.pointer(DecodeResult(struct_size=4)),
+            c.pointer(DecodeResult(struct_size=c.sizeof(DecodeResult), reserved=1)),
+            c.cast(c.c_void_p(1), c.POINTER(DecodeResult)),
+        ]:
+            self.assertEqual(
+                api.decode_with_provenance(
+                    decoder, packet, 160, pcm, 160, spans, 1, result
+                ),
+                3,
+            )
+        result = DecodeResult(struct_size=c.sizeof(DecodeResult))
+        self.assertEqual(
+            api.decode_with_provenance(
+                decoder, packet, 160, pcm, 160, spans, 1, c.byref(result)
+            ),
+            0,
+        )
+        self.assertEqual((result.frames, result.span_count), (160, 1))
+        self.assertEqual(
+            (spans[0].offset_frames, spans[0].frame_count, spans[0].origin), (0, 160, 0)
+        )

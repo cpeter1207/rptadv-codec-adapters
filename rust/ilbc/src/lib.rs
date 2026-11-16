@@ -1,7 +1,7 @@
 //! Explicit 20/30 ms iLBC contexts backed by released libilbc 2.0.2.
 //! No guessed aggregate mode or automatic mid-stream mode substitution.
 #![deny(unsafe_op_in_unsafe_fn)]
-use rptadv_codec_contract::{Config, Descriptor, Mode, Profile, Status};
+use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
 use rptadv_codec_provider::Backend;
 use std::{
     ffi::c_void,
@@ -11,6 +11,7 @@ use std::{
 
 #[link(name = "rptadv_ilbc2")]
 unsafe extern "C" {
+    fn WebRtcIlbcfix_version(version: *mut std::ffi::c_char);
     fn WebRtcIlbcfix_EncoderCreate(out: *mut *mut c_void) -> i16;
     fn WebRtcIlbcfix_DecoderCreate(out: *mut *mut c_void) -> i16;
     fn WebRtcIlbcfix_EncoderFree(state: *mut c_void) -> i16;
@@ -27,6 +28,9 @@ unsafe extern "C" {
         speech: *mut i16,
     ) -> i16;
     fn WebRtcIlbcfix_DecodePlc(state: *mut c_void, out: *mut i16, lost_frames: i16) -> i16;
+}
+unsafe extern "C" {
+    fn rptadv_ilbc_unit_recovered(state: *const c_void) -> std::ffi::c_int;
 }
 static MODES: [Mode; 2] = [
     Mode {
@@ -50,6 +54,46 @@ struct Ilbc {
     mode: u32,
 }
 impl Ilbc {
+    fn decode_units(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        mut provenance: Option<&mut [DecodeSpan]>,
+    ) -> Result<(usize, usize), Status> {
+        let mut span_count = 0;
+        let mut offset = 0;
+        let (unit, bytes) = self.unit();
+        for (frame, pcm) in packet.chunks_exact(bytes).zip(out.chunks_exact_mut(unit)) {
+            let mut encoded = [0i16; 25];
+            for (word, source) in encoded.iter_mut().zip(frame.chunks_exact(2)) {
+                *word = i16::from_ne_bytes([source[0], source[1]]);
+            }
+            let mut linear = [0i16; 240];
+            let mut speech = 0;
+            if unsafe {
+                WebRtcIlbcfix_Decode(
+                    self.state.as_ptr(),
+                    encoded.as_ptr(),
+                    bytes as i16,
+                    linear.as_mut_ptr(),
+                    &mut speech,
+                )
+            } != unit as i16
+            {
+                return Err(Status::Malformed);
+            }
+            if let Some(spans) = provenance.as_deref_mut() {
+                let origin = unsafe { rptadv_ilbc_unit_recovered(self.state.as_ptr()) };
+                let origin = u32::try_from(origin).map_err(|_| Status::Failed)?;
+                rptadv_codec_provider::append_span(spans, &mut span_count, offset, unit, origin)?;
+            }
+            offset += unit;
+            for (target, sample) in pcm.iter_mut().zip(linear) {
+                *target = f32::from(sample) / 32768.0;
+            }
+        }
+        Ok((offset, span_count))
+    }
     fn initialize(&mut self) -> Result<(), Status> {
         let result = unsafe {
             if self.encoder {
@@ -94,6 +138,14 @@ impl Backend for Ilbc {
     fn open(config: &Config, encoder: bool) -> Result<Self, Status> {
         if config.profile_id != 11 || !matches!(config.mode_id, 20 | 30) {
             return Err(Status::Unsupported);
+        }
+        let mut version = [0u8; 20];
+        unsafe {
+            WebRtcIlbcfix_version(version.as_mut_ptr().cast());
+        }
+        // A sanity check, not attestation: source/header/DSO identities are qualified at build/package time.
+        if &version[..6] != b"2.0.2\0" {
+            return Err(Status::Failed);
         }
         let mut pointer = ptr::null_mut();
         let result = unsafe {
@@ -159,31 +211,19 @@ impl Backend for Ilbc {
         Ok(pcm.len() / unit * bytes)
     }
     fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize, Status> {
-        let (unit, bytes) = self.unit();
-        for (frame, pcm) in packet.chunks_exact(bytes).zip(out.chunks_exact_mut(unit)) {
-            let mut encoded = [0i16; 25];
-            for (word, source) in encoded.iter_mut().zip(frame.chunks_exact(2)) {
-                *word = i16::from_ne_bytes([source[0], source[1]]);
-            }
-            let mut linear = [0i16; 240];
-            let mut speech = 0;
-            if unsafe {
-                WebRtcIlbcfix_Decode(
-                    self.state.as_ptr(),
-                    encoded.as_ptr(),
-                    bytes as i16,
-                    linear.as_mut_ptr(),
-                    &mut speech,
-                )
-            } != unit as i16
-            {
-                return Err(Status::Malformed);
-            }
-            for (target, sample) in pcm.iter_mut().zip(linear) {
-                *target = f32::from(sample) / 32768.0;
-            }
-        }
-        Ok(packet.len() / bytes * unit)
+        self.decode_units(packet, out, None)
+            .map(|(frames, _)| frames)
+    }
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        Ok(packet.len() / self.unit().1)
+    }
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        self.decode_units(packet, out, Some(spans))
     }
     fn reset(&mut self) -> Result<(), Status> {
         self.initialize()

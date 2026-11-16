@@ -1,6 +1,6 @@
 //! Raw GSM FR, dynamically backed by libgsm. WAV49 packing is not accepted.
 #![deny(unsafe_op_in_unsafe_fn)]
-use rptadv_codec_contract::{Config, Descriptor, Mode, Profile, Status};
+use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
 use rptadv_codec_provider::Backend;
 use std::{
     ffi::{c_int, c_void},
@@ -109,6 +109,19 @@ impl Backend for Gsm {
             }
         }
         Ok(packet.len() / 33 * 160)
+    }
+    // Audited libgsm 1.0.22 raw-FR decode rejects bad magic, otherwise decodes the unit.
+    // Normative previous-pitch fallback is ordinary decoder history, not whole-unit PLC.
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        Ok(usize::from(!packet.is_empty()))
+    }
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        rptadv_codec_provider::decode_packet(self, packet, out, spans)
     }
     fn reset(&mut self) -> Result<(), Status> {
         *self = Self::new()?;

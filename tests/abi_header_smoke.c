@@ -5,6 +5,18 @@
 #include <assert.h>
 #include <string.h>
 
+_Static_assert(sizeof(rptadv_codec_decode_span_v1) == 12, "span size");
+_Static_assert(_Alignof(rptadv_codec_decode_span_v1) == 4, "span alignment");
+_Static_assert(offsetof(rptadv_codec_decode_span_v1, origin) == 8,
+               "origin offset");
+_Static_assert(offsetof(rptadv_codec_decode_result_v1, frames) == 8,
+               "frames offset");
+_Static_assert(sizeof(rptadv_codec_decode_result_v1) == 8 + 4 * sizeof(size_t),
+               "result size");
+_Static_assert(RPTADV_CODEC_DESCRIPTOR_PROVENANCE_SIZE ==
+                   sizeof(rptadv_codec_descriptor_v1_table),
+               "tail minimum");
+
 int main(void) {
   const rptadv_codec_descriptor_v1_table *api = rptadv_codec_descriptor_v1();
   rptadv_codec_config_v1 config = {sizeof(config), RPTADV_CODEC_G711_MU, 0, 160,
@@ -35,5 +47,23 @@ int main(void) {
     assert(encoded[i] == 0xff);
   }
   api->destroy(encoder);
+  void *decoder = NULL;
+  assert(api->open_decoder(&config, &decoder) == RPTADV_CODEC_COMPLETE);
+  rptadv_codec_decode_span_v1 spans[1];
+  rptadv_codec_decode_result_v1 decoded = {.struct_size = sizeof(decoded)};
+  assert(api->decode_with_provenance(decoder, NULL, 0, NULL, 0, NULL, 0,
+                                     &decoded) == RPTADV_CODEC_COMPLETE);
+  assert(decoded.frames == 0 && decoded.span_count == 0);
+  assert(api->decode_with_provenance(decoder, encoded, 160, pcm, 159, spans, 1,
+                                     &decoded) == RPTADV_CODEC_OUTPUT_FULL);
+  assert(decoded.required_pcm_capacity == 160 &&
+         decoded.required_span_capacity == 1);
+  assert(decoded.frames == 0 && decoded.span_count == 0);
+  assert(api->decode_with_provenance(decoder, encoded, 160, pcm, 160, spans, 1,
+                                     &decoded) == RPTADV_CODEC_COMPLETE);
+  assert(decoded.frames == 160 && decoded.span_count == 1);
+  assert(spans[0].offset_frames == 0 && spans[0].frame_count == 160 &&
+         spans[0].origin == 0);
+  api->destroy(decoder);
   return 0;
 }

@@ -2,7 +2,9 @@
 //! Backend DSOs remain independent; no codec, protocol, conversion or PLC lives here.
 #![deny(unsafe_op_in_unsafe_fn, missing_docs)]
 
-use rptadv_codec_contract::{Config, Descriptor, EncodeResult, PacketInfo, Profile, Status};
+use rptadv_codec_contract::{
+    Config, DecodeResult, DecodeSpan, Descriptor, EncodeResult, PacketInfo, Profile, Status,
+};
 use std::{
     ffi::c_void,
     mem::{align_of, size_of},
@@ -34,6 +36,19 @@ pub trait Backend: Sized {
     fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, Status>;
     /// Decode a whole inspected packet; caller capacity has been checked.
     fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize, Status>;
+    /// Conservative metadata capacity for an audited profile, without state mutation.
+    fn provenance_capacity(&self, _packet: &[u8]) -> Result<usize, Status> {
+        Err(Status::Unsupported)
+    }
+    /// Decode once into caller-owned PCM and origin storage after shared preflight.
+    fn decode_provenance(
+        &mut self,
+        _packet: &[u8],
+        _out: &mut [f32],
+        _spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        Err(Status::Unsupported)
+    }
     /// Use released decoder PLC, never a new concealment algorithm. Unsupported
     /// spans must leave history/output unchanged so the ring can supply fallback.
     fn conceal(&mut self, _out: &mut [f32]) -> Result<(), Status> {
@@ -46,6 +61,7 @@ pub trait Backend: Sized {
 struct Context<B> {
     backend: B,
     maximum: usize,
+    poisoned: bool,
     encoder: Option<Encoder>,
 }
 
@@ -74,6 +90,7 @@ pub const fn descriptor<B: Backend>() -> Descriptor {
         reset: Some(reset::<B>),
         destroy: Some(destroy::<B>),
         conceal: Some(conceal::<B>),
+        decode_with_provenance: Some(decode_with_provenance::<B>),
     }
 }
 
@@ -140,6 +157,7 @@ unsafe fn open<B: Backend>(config: *const Config, out: *mut *mut c_void, encoder
         Ok(Box::new(Context {
             backend,
             maximum: config.max_packet_bytes,
+            poisoned: false,
             encoder: state,
         }))
     })();
@@ -338,6 +356,9 @@ unsafe extern "C" fn decode<B: Backend>(
         frames.write(0);
     }
     let context = unsafe { &mut *context.cast::<Context<B>>() };
+    if context.poisoned {
+        return Status::Failed as i32;
+    }
     let packet = unsafe { input(packet, bytes) };
     let required = match packet_frames(context, packet) {
         Ok(n) => n as usize,
@@ -371,6 +392,151 @@ unsafe extern "C" fn decode<B: Backend>(
     }
 }
 
+/// Record one native unit, coalescing only contiguous equal origins.
+pub fn append_span(
+    spans: &mut [DecodeSpan],
+    count: &mut usize,
+    offset: usize,
+    frames: usize,
+    origin: u32,
+) -> Result<(), Status> {
+    let offset = u32::try_from(offset).map_err(|_| Status::Failed)?;
+    let frames = u32::try_from(frames).map_err(|_| Status::Failed)?;
+    if frames == 0 || origin > 1 {
+        return Err(Status::Failed);
+    }
+    if *count != 0 {
+        let previous = spans.get_mut(*count - 1).ok_or(Status::Failed)?;
+        if previous.origin == origin
+            && previous.offset_frames.checked_add(previous.frame_count) == Some(offset)
+        {
+            previous.frame_count = previous
+                .frame_count
+                .checked_add(frames)
+                .ok_or(Status::Failed)?;
+            return Ok(());
+        }
+    }
+    *spans.get_mut(*count).ok_or(Status::Failed)? = DecodeSpan {
+        offset_frames: offset,
+        frame_count: frames,
+        origin,
+    };
+    *count += 1;
+    Ok(())
+}
+
+/// Explicit opt-in helper only for audited all-packet-decoded backends.
+pub fn decode_packet<B: Backend>(
+    backend: &mut B,
+    packet: &[u8],
+    out: &mut [f32],
+    spans: &mut [DecodeSpan],
+) -> Result<(usize, usize), Status> {
+    let frames = backend.decode(packet, out)?;
+    let mut count = 0;
+    append_span(spans, &mut count, 0, frames, 0)?;
+    Ok((frames, count))
+}
+
+fn valid_spans(spans: &[DecodeSpan], frames: usize) -> bool {
+    let mut end = 0u32;
+    for span in spans {
+        if span.origin > 1 || span.frame_count == 0 || span.offset_frames != end {
+            return false;
+        }
+        let Some(next) = end.checked_add(span.frame_count) else {
+            return false;
+        };
+        end = next;
+    }
+    end as usize == frames
+}
+
+unsafe extern "C" fn decode_with_provenance<B: Backend>(
+    raw: *mut c_void,
+    packet: *const u8,
+    bytes: usize,
+    pcm: *mut f32,
+    pcm_capacity: usize,
+    spans: *mut DecodeSpan,
+    span_capacity: usize,
+    result: *mut DecodeResult,
+) -> i32 {
+    if !unsafe { sized(result) } {
+        return Status::Malformed as i32;
+    }
+    let reserved = unsafe { (*result).reserved };
+    let mut value = DecodeResult {
+        struct_size: size_of::<DecodeResult>() as u32,
+        ..DecodeResult::default()
+    };
+    let status = if reserved != 0
+        || !valid(raw.cast::<Context<B>>(), 1)
+        || !valid(packet, bytes)
+        || !valid(pcm, pcm_capacity)
+        || !valid(spans, span_capacity)
+    {
+        Status::Malformed
+    } else {
+        provenance_block(
+            unsafe { &mut *raw.cast::<Context<B>>() },
+            unsafe { input(packet, bytes) },
+            unsafe { output(pcm, pcm_capacity) },
+            unsafe { output(spans, span_capacity) },
+            &mut value,
+        )
+    };
+    unsafe {
+        result.write(value);
+    }
+    status as i32
+}
+
+fn provenance_block<B: Backend>(
+    context: &mut Context<B>,
+    packet: &[u8],
+    pcm: &mut [f32],
+    spans: &mut [DecodeSpan],
+    result: &mut DecodeResult,
+) -> Status {
+    if context.poisoned {
+        return Status::Failed;
+    }
+    let frames = match packet_frames(context, packet) {
+        Ok(frames) => frames as usize,
+        Err(status) => return status,
+    };
+    let capacity = match context.backend.provenance_capacity(packet) {
+        Ok(capacity) => capacity,
+        Err(status) => return status,
+    };
+    result.required_pcm_capacity = frames;
+    result.required_span_capacity = capacity;
+    if pcm.len() < frames || spans.len() < capacity {
+        return Status::OutputFull;
+    }
+    if frames == 0 {
+        return Status::Complete;
+    }
+    match context
+        .backend
+        .decode_provenance(packet, &mut pcm[..frames], &mut spans[..capacity])
+    {
+        Ok((produced, count))
+            if produced == frames && count <= capacity && valid_spans(&spans[..count], frames) =>
+        {
+            result.frames = frames;
+            result.span_count = count;
+            Status::Complete
+        }
+        _ => {
+            context.poisoned = true;
+            Status::Failed
+        }
+    }
+}
+
 unsafe extern "C" fn conceal<B: Backend>(
     context: *mut c_void,
     requested: u32,
@@ -385,6 +551,9 @@ unsafe extern "C" fn conceal<B: Backend>(
         frames.write(0);
     }
     let context = unsafe { &mut *context.cast::<Context<B>>() };
+    if context.poisoned {
+        return Status::Failed as i32;
+    }
     if context.encoder.is_some() {
         return Status::Unsupported as i32;
     }
@@ -421,7 +590,10 @@ unsafe extern "C" fn reset<B: Backend>(context: *mut c_void) -> i32 {
         encoder.finished = false;
     }
     match context.backend.reset() {
-        Ok(()) => Status::Complete as i32,
+        Ok(()) => {
+            context.poisoned = false;
+            Status::Complete as i32
+        }
         Err(status) => status as i32,
     }
 }

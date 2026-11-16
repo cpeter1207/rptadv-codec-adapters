@@ -1,6 +1,7 @@
 //! Test-only C-ABI substitutes for native failure returns, never codec math.
 //! Real iLBC modes, damaged-frame recovery and signal output use the DSO suite.
 use super::*;
+use rptadv_codec_contract::DecodeSpan;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static FAULT: AtomicU32 = AtomicU32::new(0);
@@ -118,4 +119,24 @@ fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
         }
         assert_eq!(LIVE.load(Ordering::Relaxed), 0);
     }
+}
+
+#[test]
+fn provenance_native_failure_never_publishes_spans() {
+    FAULT.store(0, Ordering::Relaxed);
+    let config = Config {
+        struct_size: size_of::<Config>() as u32,
+        profile_id: 11,
+        mode_id: 30,
+        packet_frames: 240,
+        max_packet_bytes: 150,
+    };
+    let mut decoder = Ilbc::open(&config, false).unwrap();
+    let mut spans = [DecodeSpan::default(); 3];
+    assert_eq!(decoder.provenance_capacity(&[0; 150]), Ok(3));
+    assert_eq!(
+        decoder.decode_provenance(&[0; 150], &mut [0.0; 720], &mut spans),
+        Err(Status::Malformed)
+    );
+    assert_eq!(spans, [DecodeSpan::default(); 3]);
 }

@@ -84,6 +84,17 @@ impl Backend for Probe {
             }
         }
     }
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        Ok(usize::from(!packet.is_empty()))
+    }
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        decode_packet(self, packet, out, spans)
+    }
     fn conceal(&mut self, out: &mut [f32]) -> Result<(), Status> {
         if self.0 == 11 {
             Err(Status::Failed)
@@ -236,4 +247,152 @@ fn contract_failed_backend_results_are_not_reported_as_success() {
         5
     );
     assert_eq!(count, 0);
+}
+
+#[test]
+fn provenance_preflight_and_poison_are_non_consuming_until_reset() {
+    let mut owner = context(0, false);
+    let raw = (&mut *owner as *mut Context<Probe>).cast();
+    let mut pcm = [9.0; 8];
+    let mut spans = [DecodeSpan::default(); 2];
+    let mut result = DecodeResult {
+        struct_size: size_of::<DecodeResult>() as u32,
+        ..Default::default()
+    };
+    let packet = [0u8; 8];
+    for (pcm_capacity, span_capacity) in [(7, 2), (8, 0)] {
+        assert_eq!(
+            unsafe {
+                decode_with_provenance::<Probe>(
+                    raw,
+                    packet.as_ptr(),
+                    8,
+                    pcm.as_mut_ptr(),
+                    pcm_capacity,
+                    spans.as_mut_ptr(),
+                    span_capacity,
+                    &mut result,
+                )
+            },
+            2
+        );
+        assert_eq!((result.frames, result.span_count), (0, 0));
+        assert_eq!(
+            (result.required_pcm_capacity, result.required_span_capacity),
+            (8, 1)
+        );
+        assert_eq!(pcm, [9.0; 8]);
+    }
+    assert_eq!(
+        unsafe {
+            decode_with_provenance::<Probe>(
+                raw,
+                packet.as_ptr(),
+                8,
+                pcm.as_mut_ptr(),
+                8,
+                spans.as_mut_ptr(),
+                2,
+                &mut result,
+            )
+        },
+        0
+    );
+    assert_eq!((result.frames, result.span_count), (8, 1));
+    assert_eq!(
+        spans[0],
+        DecodeSpan {
+            offset_frames: 0,
+            frame_count: 8,
+            origin: 0
+        }
+    );
+    owner.backend.0 = 8;
+    assert_eq!(
+        unsafe {
+            decode_with_provenance::<Probe>(
+                raw,
+                packet.as_ptr(),
+                8,
+                pcm.as_mut_ptr(),
+                8,
+                spans.as_mut_ptr(),
+                2,
+                &mut result,
+            )
+        },
+        5
+    );
+    assert_eq!((result.frames, result.span_count), (0, 0));
+    owner.backend.0 = 10;
+    assert_eq!(unsafe { reset::<Probe>(raw) }, 5);
+    assert!(owner.poisoned);
+    owner.backend.0 = 0;
+    assert_eq!(
+        unsafe {
+            decode_with_provenance::<Probe>(
+                raw,
+                packet.as_ptr(),
+                8,
+                pcm.as_mut_ptr(),
+                8,
+                spans.as_mut_ptr(),
+                2,
+                &mut result,
+            )
+        },
+        5
+    );
+    assert_eq!(unsafe { reset::<Probe>(raw) }, 0);
+    assert!(!owner.poisoned);
+    assert_eq!(
+        unsafe {
+            decode_with_provenance::<Probe>(
+                raw,
+                packet.as_ptr(),
+                8,
+                pcm.as_mut_ptr(),
+                8,
+                spans.as_mut_ptr(),
+                2,
+                &mut result,
+            )
+        },
+        0
+    );
+}
+
+#[test]
+fn provenance_span_validation_rejects_invalid_coverage() {
+    let good = DecodeSpan {
+        offset_frames: 0,
+        frame_count: 8,
+        origin: 0,
+    };
+    assert!(valid_spans(&[good], 8));
+    assert!(valid_spans(&[], 0));
+    for span in [
+        DecodeSpan {
+            frame_count: 0,
+            ..good
+        },
+        DecodeSpan {
+            offset_frames: 1,
+            ..good
+        },
+        DecodeSpan {
+            frame_count: 7,
+            ..good
+        },
+        DecodeSpan { origin: 2, ..good },
+        DecodeSpan {
+            offset_frames: u32::MAX,
+            frame_count: 2,
+            ..good
+        },
+    ] {
+        assert!(!valid_spans(&[span], 8));
+    }
+    assert!(!valid_spans(&[good, good], 16));
+    assert!(!valid_spans(&[], 8));
 }

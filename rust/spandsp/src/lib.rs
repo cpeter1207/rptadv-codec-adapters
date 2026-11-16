@@ -2,7 +2,7 @@
 //! PCM is converted only at the backend's S16 boundary. Native decoder behavior
 //! is preserved; this adapter adds no resampling or custom PLC.
 #![deny(unsafe_op_in_unsafe_fn)]
-use rptadv_codec_contract::{Config, Descriptor, Mode, Profile, Status};
+use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
 use rptadv_codec_provider::Backend;
 use std::{
     ffi::{c_int, c_void},
@@ -217,6 +217,22 @@ impl Backend for Span {
             offset += count;
         }
         Ok(offset)
+    }
+    // Audited SpanDSP 0.0.6 G722/G726 consume each packed codeword; no unit PLC branch.
+    // LPC10 is deliberately unaudited and unsupported by this optional operation.
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        if self.profile == 8 {
+            return Err(Status::Unsupported);
+        }
+        Ok(usize::from(!packet.is_empty()))
+    }
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        rptadv_codec_provider::decode_packet(self, packet, out, spans)
     }
     fn reset(&mut self) -> Result<(), Status> {
         *self = Self::new(self.profile, self.encoder)?;

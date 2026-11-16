@@ -120,6 +120,54 @@ pub struct EncodeResult {
     pub required_capacity: usize,
 }
 
+/// One exhaustive coding-unit origin range; this does not claim sample purity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct DecodeSpan {
+    /// Offset in source PCM frames, relative to this packet.
+    pub offset_frames: u32,
+    /// Nonzero source PCM frame count.
+    pub frame_count: u32,
+    /// Zero is PacketDecoded; one is NativeRecovered. Others are invalid.
+    pub origin: u32,
+}
+
+/// Bounded provenance result. Only Complete publishes frames and spans.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct DecodeResult {
+    /// Caller-supplied complete record size.
+    pub struct_size: u32,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Produced source PCM frames.
+    pub frames: usize,
+    /// Produced exhaustive spans.
+    pub span_count: usize,
+    /// Required PCM capacity, also on OutputFull.
+    pub required_pcm_capacity: usize,
+    /// Conservative metadata capacity, also on OutputFull.
+    pub required_span_capacity: usize,
+}
+
+/// Optional append-only provenance operation. Empty input probes support without processing.
+pub type DecodeWithProvenance = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    usize,
+    *mut f32,
+    usize,
+    *mut DecodeSpan,
+    usize,
+    *mut DecodeResult,
+) -> i32;
+
+/// Active operation prefix through conceal, independent of optional extensions.
+pub const DESCRIPTOR_ACTIVE_SIZE: usize = std::mem::offset_of!(Descriptor, decode_with_provenance);
+/// Minimum table size that includes the provenance operation.
+pub const DESCRIPTOR_PROVENANCE_SIZE: usize =
+    DESCRIPTOR_ACTIVE_SIZE + std::mem::size_of::<Option<DecodeWithProvenance>>();
+
 /// Immutable operations published independently by every provider DSO.
 ///
 /// All callbacks run outside audio. Contexts have a single owner; callers retain
@@ -169,4 +217,7 @@ pub struct Descriptor {
     /// returns zero frames without history/output mutation; OutputFull reports
     /// required capacity before any decoder operation.
     pub conceal: Option<unsafe extern "C" fn(*mut c_void, u32, *mut f32, usize, *mut usize) -> i32>,
+    /// Decode once with exhaustive unit origins. Both capacities are checked before mutation.
+    /// Unsupported profiles consume nothing; post-processing failure requires successful reset.
+    pub decode_with_provenance: Option<DecodeWithProvenance>,
 }

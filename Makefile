@@ -18,6 +18,7 @@ RUST_SOURCES := $(shell find rust -type f \( -name '*.rs' -o -name '*.c' -o -nam
 TEST_C_SOURCES := $(wildcard tests/*.c rust/client/tests/*.c)
 EXTERNAL_SOURCES := $(shell find packaging/external -type f ! -name '*.pyc')
 export RPTADV_CODEC_BACKEND_LIBDIR ?= $(CURDIR)/build/backends/lib
+export RPTADV_CODEC_ILBC_INCLUDE ?= $(RPTADV_CODEC_BACKEND_LIBDIR)/../include
 export LD_LIBRARY_PATH := $(RPTADV_CODEC_BACKEND_LIBDIR)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
 
 .PHONY: all external backend-check sources-check test abi-check lint static-analysis docs quality install install-check coverage coverage-foundations coverage-codecs coverage-owned-c package-check package-artifact-check debian-package-check release-packages dist platform-verify clean
@@ -65,11 +66,11 @@ lint:
 	$(CARGO) fmt --all -- --check
 	ruff format --check tests packaging
 	ruff check tests packaging
-	clang-format --dry-run --Werror include/rptadv_codec.h $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c packaging/external/dialogic/dialogic.c
+	clang-format --dry-run --Werror include/rptadv_codec.h $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c rust/ilbc/src/provenance.c packaging/external/dialogic/dialogic.c
 
 static-analysis:
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
-	cppcheck --enable=warning,style,performance,portability --error-exitcode=1 --force --std=c11 -Iinclude $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c packaging/external/dialogic/dialogic.c
+	cppcheck --enable=warning,style,performance,portability --error-exitcode=1 --force --std=c11 -Iinclude -I$(RPTADV_CODEC_ILBC_INCLUDE) $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c rust/ilbc/src/provenance.c packaging/external/dialogic/dialogic.c
 
 docs:
 	mkdir -p build
@@ -100,7 +101,11 @@ install-check: all
 	$(MAKE) DESTDIR="$$stage" install; \
 	for library in $(LIBRARIES); do test -f "$$stage$(LIBDIR)/$$library.so.1"; done; \
 	test -f "$$stage$(PREFIX)/include/rptadv-codec/rptadv_codec.h"; \
-	test -z "$$(find "$$stage" -name '*.a')"
+	test -z "$$(find "$$stage" -name '*.a')"; \
+	cflags=$$(PKG_CONFIG_LIBDIR="$$stage$(LIBDIR)/pkgconfig" PKG_CONFIG_SYSROOT_DIR="$$stage" pkg-config --cflags rptadv_codec); \
+	$(CC) -std=c11 -Wall -Wextra -Werror $$cflags tests/abi_header_smoke.c \
+	  -L"$$stage$(LIBDIR)" -lrptadv_codec_g711 -o "$$stage/abi-header-smoke"; \
+	LD_LIBRARY_PATH="$$stage$(LIBDIR):$$LD_LIBRARY_PATH" "$$stage/abi-header-smoke"
 
 # Instrumented providers keep the versioned paths used by the installed client.
 coverage:
