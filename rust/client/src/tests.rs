@@ -472,3 +472,276 @@ fn loaded_provider_metadata_failures_do_not_advertise_partial_catalogs() {
     }
     std::fs::remove_file(output).unwrap();
 }
+
+#[test]
+fn active_prefix_without_provenance_remains_usable_but_cannot_require_it() {
+    let owner = catalog();
+    let valid = owner.selected[&ProfileId::G711Mu].provider.api;
+    for size in [DESCRIPTOR_ACTIVE_SIZE, DESCRIPTOR_PROVENANCE_SIZE - 1] {
+        let mut raw = valid;
+        raw.struct_size = size as u32;
+        let copied = unsafe { table(&raw) }.unwrap();
+        assert!(copied.decode.is_some());
+        assert!(copied.decode_with_provenance.is_none());
+    }
+    let mut short = valid;
+    short.struct_size = DESCRIPTOR_ACTIVE_SIZE as u32 - 1;
+    assert!(unsafe { table(&short) }.is_err());
+    let mut owner = catalog();
+    api(&mut owner).decode_with_provenance = None;
+    let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
+    assert_eq!(
+        decoder.require_provenance().unwrap_err().status,
+        Status::Unsupported
+    );
+    assert_eq!(decoder.decode(&[255], &mut [0.0]), Ok(1));
+}
+
+unsafe extern "C" fn provenance_return(
+    _: *mut c_void,
+    _: *const u8,
+    _: usize,
+    _: *mut f32,
+    _: usize,
+    spans: *mut DecodeSpan,
+    capacity: usize,
+    out: *mut RawDecoded,
+) -> i32 {
+    SCRIPT.with_borrow_mut(|script| {
+        script.calls.push("provenance");
+        unsafe {
+            (*out).frames = script.frames;
+            (*out).span_count = usize::from(script.frames != 0);
+            (*out).required_pcm_capacity = 160;
+            (*out).required_span_capacity = 2;
+            if capacity != 0 {
+                spans.write(DecodeSpan {
+                    offset_frames: 0,
+                    frame_count: script.frames as u32,
+                    origin: 0,
+                });
+            }
+        }
+        script.decode_code
+    })
+}
+
+#[test]
+fn provenance_errors_never_request_second_decode_or_conceal() {
+    let mut owner = catalog();
+    api(&mut owner).decode_with_provenance = Some(provenance_return);
+    api(&mut owner).conceal = Some(conceal_return);
+    let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
+    SCRIPT.set(Script {
+        decode_code: 2,
+        ..Default::default()
+    });
+    let failure = decoder
+        .decode_with_provenance(&[0], &mut [], &mut [])
+        .unwrap_err();
+    assert_eq!(failure.status, Status::OutputFull);
+    assert_eq!(
+        (
+            failure.required_pcm_capacity,
+            failure.required_span_capacity
+        ),
+        (160, 2)
+    );
+    SCRIPT.set(Script {
+        decode_code: 3,
+        ..Default::default()
+    });
+    assert_eq!(
+        decoder
+            .decode_with_provenance(&[0], &mut [0.0], &mut [DecodeSpan::default()])
+            .unwrap_err()
+            .status,
+        Status::Malformed
+    );
+    SCRIPT.with_borrow(|script| assert_eq!(script.calls, ["provenance"]));
+}
+
+#[test]
+fn provenance_validates_exhaustive_unit_ranges() {
+    let good = DecodeSpan {
+        offset_frames: 0,
+        frame_count: 4,
+        origin: 0,
+    };
+    assert!(validate_spans(&[good], 4));
+    assert!(validate_spans(&[], 0));
+    for bad in [
+        DecodeSpan {
+            offset_frames: 1,
+            ..good
+        },
+        DecodeSpan {
+            frame_count: 0,
+            ..good
+        },
+        DecodeSpan { origin: 2, ..good },
+        DecodeSpan {
+            frame_count: u32::MAX,
+            ..good
+        },
+    ] {
+        assert!(!validate_spans(&[bad], 4));
+    }
+    for offset_frames in [0, 3, 5, u32::MAX] {
+        assert!(!validate_spans(
+            &[
+                good,
+                DecodeSpan {
+                    offset_frames,
+                    ..good
+                }
+            ],
+            8
+        ));
+    }
+    assert!(!validate_spans(&[good], 5));
+}
+
+unsafe extern "C" fn provenance_invalid_result(
+    _: *mut c_void,
+    _: *const u8,
+    _: usize,
+    _: *mut f32,
+    _: usize,
+    spans: *mut DecodeSpan,
+    _: usize,
+    out: *mut RawDecoded,
+) -> i32 {
+    SCRIPT.with_borrow_mut(|script| {
+        script.calls.push("provenance");
+        let mut result = RawDecoded {
+            struct_size: size_of::<RawDecoded>() as u32,
+            frames: 2,
+            span_count: 1,
+            required_pcm_capacity: 2,
+            required_span_capacity: 1,
+            ..Default::default()
+        };
+        let mut span = DecodeSpan {
+            offset_frames: 0,
+            frame_count: 2,
+            origin: 0,
+        };
+        match script.code {
+            1 => result.struct_size = 4,
+            2 => result.reserved = 1,
+            3 => result.frames = 3,
+            4 => result.span_count = 2,
+            5 => result.required_pcm_capacity = 1,
+            6 => result.required_span_capacity = 2,
+            7 => span.frame_count = 0,
+            8 => span.origin = 2,
+            9 => span.offset_frames = 1,
+            10 => span.frame_count = 1,
+            _ => {}
+        }
+        unsafe {
+            spans.write(span);
+            out.write(result);
+        }
+        script.decode_code
+    })
+}
+
+#[test]
+fn provenance_invalid_results_poison_without_publishing_or_concealing() {
+    for code in 1..=10 {
+        let mut owner = catalog();
+        api(&mut owner).decode_with_provenance = Some(provenance_invalid_result);
+        let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
+        SCRIPT.set(Script {
+            code,
+            ..Default::default()
+        });
+        assert_eq!(
+            decoder
+                .decode_with_provenance(&[0; 2], &mut [0.0; 2], &mut [DecodeSpan::default()])
+                .unwrap_err()
+                .status,
+            Status::Failed
+        );
+        assert_eq!(
+            decoder.require_provenance().unwrap_err().status,
+            Status::Failed
+        );
+        SCRIPT.with_borrow(|script| assert_eq!(script.calls, ["provenance"]));
+        decoder.reset().unwrap();
+    }
+}
+
+#[test]
+fn provenance_failure_cannot_publish_nonzero_counts_or_bad_sized_result() {
+    for (code, decode_code) in [(0, 2), (1, 3), (2, 4), (0, 1)] {
+        let mut owner = catalog();
+        api(&mut owner).decode_with_provenance = Some(provenance_invalid_result);
+        let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
+        SCRIPT.set(Script {
+            code,
+            decode_code,
+            ..Default::default()
+        });
+        assert_eq!(
+            decoder
+                .decode_with_provenance(&[0; 2], &mut [0.0; 2], &mut [DecodeSpan::default()])
+                .unwrap_err()
+                .status,
+            Status::Failed
+        );
+    }
+}
+
+thread_local! {
+    static OBSERVATION_ALLOCATION: std::cell::Cell<(bool, usize, usize)> =
+        const { std::cell::Cell::new((false, 0, 0)) };
+}
+struct ObservationAllocator;
+unsafe impl std::alloc::GlobalAlloc for ObservationAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = OBSERVATION_ALLOCATION.try_with(|state| {
+            let (guard, allocs, frees) = state.get();
+            state.set((guard, allocs + usize::from(guard), frees));
+        });
+        unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+        let _ = OBSERVATION_ALLOCATION.try_with(|state| {
+            let (guard, allocs, frees) = state.get();
+            state.set((guard, allocs, frees + usize::from(guard)));
+        });
+        unsafe {
+            std::alloc::GlobalAlloc::dealloc(&std::alloc::System, pointer, layout);
+        }
+    }
+}
+#[global_allocator]
+static OBSERVATION_ALLOCATOR: ObservationAllocator = ObservationAllocator;
+
+#[test]
+fn provenance_client_probe_decode_and_capacity_retry_do_not_allocate_or_free() {
+    let owner = catalog();
+    let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
+    let mut pcm = [0.0; 160];
+    let mut spans = [DecodeSpan::default()];
+    OBSERVATION_ALLOCATION.set((true, 0, 0));
+    let probe = decoder.require_provenance();
+    let short = decoder.decode_with_provenance(&[255; 160], &mut pcm, &mut []);
+    let first = decoder.decode_with_provenance(&[255; 160], &mut pcm, &mut spans);
+    let repeat = decoder.decode_with_provenance(&[255; 160], &mut pcm, &mut spans);
+    let (_, allocations, frees) = OBSERVATION_ALLOCATION.replace((false, 0, 0));
+    assert_eq!(probe, Ok(()));
+    assert_eq!(short.unwrap_err().status, Status::OutputFull);
+    assert_eq!(
+        first,
+        Ok(DecodeResult {
+            frames: 160,
+            span_count: 1
+        })
+    );
+    assert_eq!(repeat, first);
+    assert_eq!((allocations, frees), (0, 0));
+}
