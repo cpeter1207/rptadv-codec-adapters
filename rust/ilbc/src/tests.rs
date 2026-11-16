@@ -2,7 +2,13 @@
 //! Real iLBC modes, damaged-frame recovery and signal output use the DSO suite.
 use super::*;
 use rptadv_codec_contract::DecodeSpan;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+
+// Own the process-global fault/lifetime fixture through context destruction.
+static FIXTURE: Mutex<()> = Mutex::new(());
 
 static FAULT: AtomicU32 = AtomicU32::new(0);
 static LIVE: AtomicU32 = AtomicU32::new(0);
@@ -77,6 +83,7 @@ extern "C" fn failed_conceal(_: *mut c_void, _: *mut i16, _: i16) -> i16 {
 
 #[test]
 fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
+    let _fixture = FIXTURE.lock().unwrap();
     for mode_id in [20, 30] {
         let frames = if mode_id == 20 { 160 } else { 240 };
         let bytes = if mode_id == 20 { 38 } else { 50 };
@@ -123,6 +130,7 @@ fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
 
 #[test]
 fn provenance_native_failure_never_publishes_spans() {
+    let _fixture = FIXTURE.lock().unwrap();
     FAULT.store(0, Ordering::Relaxed);
     let config = Config {
         struct_size: size_of::<Config>() as u32,
