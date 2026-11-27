@@ -12,6 +12,11 @@
 static void *native;
 static int fault, calls, live;
 
+const char *opus_get_version_string(void) {
+  const char *(*version)(void) = dlsym(native, "opus_get_version_string");
+  return fault == 9 ? "unreviewed libopus" : version();
+}
+
 OpusEncoder *opus_encoder_create(opus_int32 rate, int channels, int application,
                                  int *error) {
   OpusEncoder *(*create)(opus_int32, int, int, int *) =
@@ -85,10 +90,19 @@ int opus_encoder_ctl(OpusEncoder *state, int request, ...) {
 }
 
 int opus_decoder_ctl(OpusDecoder *state, int request, ...) {
-  (void)state;
-  assert(request == OPUS_RESET_STATE);
+  int (*control)(OpusDecoder *, int, ...) = dlsym(native, "opus_decoder_ctl");
   ++calls;
-  return fault == 6 ? OPUS_INTERNAL_ERROR : OPUS_OK;
+  if (request == OPUS_RESET_STATE)
+    return fault == 6 ? OPUS_INTERNAL_ERROR : control(state, request);
+  assert(request == OPUS_GET_FINAL_RANGE_REQUEST);
+  va_list arguments;
+  va_start(arguments, request);
+  opus_uint32 *range = va_arg(arguments, opus_uint32 *);
+  va_end(arguments);
+  int result = control(state, request, range);
+  if (fault == 7 && result == OPUS_OK)
+    *range = 0;
+  return result;
 }
 
 opus_int32 opus_encode_float(OpusEncoder *state, const float *pcm, int frames,
@@ -104,11 +118,12 @@ opus_int32 opus_encode_float(OpusEncoder *state, const float *pcm, int frames,
 
 int opus_decode_float(OpusDecoder *state, const unsigned char *packet,
                       opus_int32 bytes, float *pcm, int maximum, int fec) {
-  (void)state;
-  (void)bytes;
-  (void)pcm;
-  (void)fec;
   ++calls;
+  if (fault >= 7) {
+    int (*decode)(OpusDecoder *, const unsigned char *, opus_int32, float *,
+                  int, int) = dlsym(native, "opus_decode_float");
+    return decode(state, packet, bytes, pcm, maximum, fec);
+  }
   return packet ? OPUS_INVALID_PACKET : maximum - 1;
 }
 
@@ -175,7 +190,56 @@ int main(int argc, char **argv) {
   assert(api->reset(encoder) == RPTADV_CODEC_FAILED);
   assert(api->reset(decoder) == RPTADV_CODEC_FAILED);
   assert(calls == 2);
+
+  /* A successful native hybrid decode with uncertain origin publishes nothing.
+   * Its poisoned context needs an acknowledged reset before more PCM. */
+  const uint8_t hybrid[] = {0x78, 0, 0};
+  rptadv_codec_decode_span_v1 span = {0};
+  rptadv_codec_decode_result_v1 decoded = {.struct_size = sizeof(decoded)};
+  fault = 8;
+  assert(api->reset(decoder) == RPTADV_CODEC_COMPLETE);
+  calls = 0;
+  const uint8_t malformed[] = {0x02, 0xFF};
+  assert(api->decode_with_provenance(decoder, malformed, sizeof(malformed), pcm,
+                                     960, &span, 1,
+                                     &decoded) == RPTADV_CODEC_MALFORMED);
+  assert(api->decode_with_provenance(decoder, hybrid, sizeof(hybrid), NULL, 0,
+                                     NULL, 0,
+                                     &decoded) == RPTADV_CODEC_OUTPUT_FULL);
+  assert(calls == 0 && decoded.frames == 0 && decoded.span_count == 0);
+  assert(decoded.required_pcm_capacity == 960 &&
+         decoded.required_span_capacity == 1);
+  fault = 7;
+  calls = 0;
+  assert(api->decode_with_provenance(decoder, hybrid, sizeof(hybrid), pcm, 960,
+                                     &span, 1,
+                                     &decoded) == RPTADV_CODEC_FAILED);
+  assert(calls == 2 && decoded.frames == 0 && decoded.span_count == 0);
+  fault = 8;
+  calls = 0;
+  assert(api->decode_with_provenance(decoder, hybrid, sizeof(hybrid), pcm, 960,
+                                     &span, 1,
+                                     &decoded) == RPTADV_CODEC_FAILED);
+  assert(calls == 0);
+  assert(api->reset(decoder) == RPTADV_CODEC_COMPLETE);
+  assert(api->decode_with_provenance(decoder, hybrid, sizeof(hybrid), pcm, 960,
+                                     &span, 1,
+                                     &decoded) == RPTADV_CODEC_COMPLETE);
+  assert(calls == 3 && decoded.frames == 960 && decoded.span_count == 1);
+  assert(span.offset_frames == 0 && span.frame_count == 960 &&
+         span.origin == 0);
+
   api->destroy(encoder);
+  api->destroy(decoder);
+  fault = 9;
+  assert(api->open_decoder(&config, &decoder) == RPTADV_CODEC_COMPLETE);
+  calls = 0;
+  assert(api->decode_with_provenance(decoder, NULL, 0, NULL, 0, NULL, 0,
+                                     &decoded) == RPTADV_CODEC_UNSUPPORTED);
+  assert(calls == 0);
+  assert(api->decode(decoder, hybrid, sizeof(hybrid), pcm, 960, &frames) ==
+         RPTADV_CODEC_COMPLETE);
+  assert(calls == 1 && frames == 960);
   api->destroy(decoder);
   assert(live == 0);
   assert(dlclose(library) == 0);

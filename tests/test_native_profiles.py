@@ -523,7 +523,7 @@ class NativeProvenance(ProviderHarness):
         return library, api, handles
 
     def test_provenance_support_probe_is_explicit_for_each_profile(self):
-        supported = {1, 2, 3, 5, 7, 11, 12, 13, 14}
+        supported = {1, 2, 3, 5, 7, 11, 12, 13, 14, 16}
         for backend, profile, frames, _, mode, _ in PROFILES:
             with self.subTest(profile=profile, mode=mode):
                 _, api, (_, decoder) = self.provenance_api(
@@ -546,6 +546,129 @@ class NativeProvenance(ProviderHarness):
                     ),
                     (0, 0, 0, 0, 0),
                 )
+
+    def test_opus_provenance_matches_whole_native_decode(self):
+        # dependencies/codecs.json pins Xiph.Org Opus 1.5.2. Require that
+        # backend for this characterization, including the short-unit behavior.
+        native = c.CDLL("libopus.so.0")
+        native.opus_get_version_string.restype = c.c_char_p
+        self.assertEqual(native.opus_get_version_string(), b"libopus 1.5.2")
+        pointer, integer = c.c_void_p, c.c_int
+        native.opus_encoder_create.argtypes = [integer, integer, integer, pointer]
+        native.opus_encoder_create.restype = pointer
+        native.opus_decoder_create.argtypes = [integer, integer, pointer]
+        native.opus_decoder_create.restype = pointer
+        native.opus_encoder_destroy.argtypes = [pointer]
+        native.opus_decoder_destroy.argtypes = [pointer]
+        native.opus_encoder_ctl.argtypes = [pointer, integer]
+        native.opus_encode_float.argtypes = [
+            pointer,
+            pointer,
+            integer,
+            pointer,
+            integer,
+        ]
+        native.opus_decode_float.argtypes = [
+            pointer,
+            pointer,
+            integer,
+            pointer,
+            integer,
+            integer,
+        ]
+        frames = 960
+        for channels, application, bandwidth, bitrate, configs in [
+            (1, 2051, 1105, 48000, range(16, 32)),
+            (1, 2048, 1103, 20000, range(12)),
+            (1, 2048, 1105, 36000, range(12, 16)),
+            (2, 2051, 1105, 64000, range(16, 32)),
+        ]:
+            with self.subTest(channels=channels, configs=configs):
+                _, api, (_, decoder) = self.provenance_api("opus", 16, frames)
+                err = integer()
+                encoder = native.opus_encoder_create(
+                    48000, channels, application, c.byref(err)
+                )
+                self.assertEqual(err.value, 0)
+                self.addCleanup(native.opus_encoder_destroy, encoder)
+                reference = native.opus_decoder_create(48000, 1, c.byref(err))
+                self.assertEqual(err.value, 0)
+                self.addCleanup(native.opus_decoder_destroy, reference)
+                for request, value in [(4008, bandwidth), (4002, bitrate), (4016, 0)]:
+                    self.assertEqual(
+                        native.opus_encoder_ctl(encoder, request, value), 0
+                    )
+                wire = (c.c_uint8 * 1276)()
+                for block in range(7):
+                    samples = (c.c_float * (frames * channels))(
+                        *(
+                            0.1 * math.sin((block * frames + i // channels) * 0.038)
+                            + 0.04 * math.sin(i * (0.189 + 0.01 * (i % channels)))
+                            for i in range(frames * channels)
+                        )
+                    )
+                    length = native.opus_encode_float(
+                        encoder, samples, frames, wire, len(wire)
+                    )
+                    self.assertGreater(length, 2)
+                toc, unit = wire[0], bytes(wire[1:length])
+                self.assertEqual(toc & 3, 0)
+                self.assertIn(toc >> 3, configs)
+                self.assertLess(len(unit), 252)
+                for packet, origins in [
+                    (bytes([toc]) + unit, [0]),
+                    (bytes([toc | 2, 0]) + unit, [1, 0]),
+                    (
+                        bytes([toc | 3, 0x83, len(unit), 1]) + unit + b"\xff" + unit,
+                        [0, 1, 0],
+                    ),
+                    (bytes([toc | 2, 0, 0xFF]), [1, 1]),
+                    (bytes([toc | 3, 6]) + unit * 6, [0] * 6),
+                    (bytes([toc]) + unit, [0]),
+                ]:
+                    wire = (c.c_uint8 * len(packet)).from_buffer_copy(packet)
+                    count = frames * len(origins)
+                    pcm, expected = (c.c_float * count)(), (c.c_float * count)()
+                    spans = (DecodeSpan * len(origins))()
+                    result = DecodeResult(struct_size=c.sizeof(DecodeResult))
+                    self.assertEqual(
+                        api.decode_with_provenance(
+                            decoder, wire, len(wire), None, 0, None, 0, c.byref(result)
+                        ),
+                        2,
+                    )
+                    self.assertEqual((result.frames, result.span_count), (0, 0))
+                    self.assertEqual(
+                        (result.required_pcm_capacity, result.required_span_capacity),
+                        (count, len(origins)),
+                    )
+                    self.assertEqual(
+                        api.decode_with_provenance(
+                            decoder,
+                            wire,
+                            len(wire),
+                            pcm,
+                            count,
+                            spans,
+                            len(spans),
+                            c.byref(result),
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        native.opus_decode_float(
+                            reference, wire, len(wire), expected, count, 0
+                        ),
+                        count,
+                    )
+                    self.assertEqual(result.frames, count)
+                    self.assertEqual(bytes(pcm), bytes(expected))
+                    expanded = []
+                    for span in spans[: result.span_count]:
+                        self.assertEqual(span.offset_frames, len(expanded) * frames)
+                        self.assertEqual(span.frame_count % frames, 0)
+                        expanded.extend([span.origin] * (span.frame_count // frames))
+                    self.assertEqual(expanded, origins)
 
     def test_ilbc_mixed_units_match_native_pcm_and_subsequent_history(self):
         native = c.CDLL("librptadv_ilbc2.so.2")
