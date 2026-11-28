@@ -161,8 +161,9 @@ typedef struct rptadv_codec_descriptor_v1_table {
   /** Optional append-only operation. Empty packet and zero capacities probe the
    * selected profile/mode without native processing: Complete/zero or
    * Unsupported. Preflight checks both conservative capacities before any
-   * decoder mutation. Metadata bound is packet bytes / configured unit bytes
-   * (38/50) for iLBC, one for other audited nonempty packets, zero for empty.
+   * decoder mutation. The metadata bound is the number of coded units for iLBC
+   * and Opus, one for other audited nonempty packets, and zero for an empty
+   * probe. On OutputFull, use required_span_capacity to size the retry.
    * Adjacent equal origins may coalesce, but preflight uses the full bound.
    * Complete spans cover all PCM in order; callers must not
    * publish other results. Unexpected processing failure poisons the context
