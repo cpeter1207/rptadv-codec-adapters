@@ -1,1 +1,3 @@
 usr/lib/*/librptadv_codec_spandsp.so.1*
+usr/lib/*/librptadv_spandsp_decode.so.1*
+usr/share/doc/rptadv-spandsp

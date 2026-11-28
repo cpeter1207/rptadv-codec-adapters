@@ -1,5 +1,5 @@
 //! Independent G.711 mu-law/A-law provider backed by released 0BSD algorithms.
-use rptadv_codec_contract::{Config, Descriptor, Mode, Profile, Status};
+use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
 use rptadv_codec_provider::Backend;
 use std::mem::size_of;
 
@@ -69,6 +69,18 @@ impl Backend for G711 {
             *output = f32::from(linear) / 32768.0;
         }
         Ok(packet.len())
+    }
+    // Audited 0.7.0 decode_alaw/decode_ulaw are total u8 table lookups; no PLC path.
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        Ok(usize::from(!packet.is_empty()))
+    }
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        rptadv_codec_provider::decode_packet(self, packet, out, spans)
     }
     fn reset(&mut self) -> Result<(), Status> {
         Ok(())

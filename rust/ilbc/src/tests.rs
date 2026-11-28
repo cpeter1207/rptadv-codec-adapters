@@ -1,7 +1,14 @@
 //! Test-only C-ABI substitutes for native failure returns, never codec math.
 //! Real iLBC modes, damaged-frame recovery and signal output use the DSO suite.
 use super::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use rptadv_codec_contract::DecodeSpan;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+
+// Own the process-global fault/lifetime fixture through context destruction.
+static FIXTURE: Mutex<()> = Mutex::new(());
 
 static FAULT: AtomicU32 = AtomicU32::new(0);
 static LIVE: AtomicU32 = AtomicU32::new(0);
@@ -31,6 +38,16 @@ fn initialize() -> i16 {
     }
 }
 
+#[unsafe(export_name = "WebRtcIlbcfix_version")]
+unsafe extern "C" fn version(output: *mut std::ffi::c_char) {
+    let version = if FAULT.load(Ordering::Relaxed) == 14 {
+        b"2.0.1\0"
+    } else {
+        b"2.0.2\0"
+    };
+    // The declared native caller passes writable storage for the version string.
+    unsafe { std::ptr::copy_nonoverlapping(version.as_ptr(), output.cast(), version.len()) };
+}
 #[unsafe(export_name = "WebRtcIlbcfix_EncoderCreate")]
 unsafe extern "C" fn encoder_create(out: *mut *mut c_void) -> i16 {
     unsafe { create(out) }
@@ -76,6 +93,7 @@ extern "C" fn failed_conceal(_: *mut c_void, _: *mut i16, _: i16) -> i16 {
 
 #[test]
 fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
+    let _fixture = FIXTURE.lock().unwrap();
     for mode_id in [20, 30] {
         let frames = if mode_id == 20 { 160 } else { 240 };
         let bytes = if mode_id == 20 { 38 } else { 50 };
@@ -86,7 +104,7 @@ fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
             packet_frames: frames as u32,
             max_packet_bytes: 65503,
         };
-        for fault in [1, 2, 7] {
+        for fault in [1, 2, 7, 14] {
             FAULT.store(fault, Ordering::Relaxed);
             for encoder in [true, false] {
                 assert!(matches!(Ilbc::open(&config, encoder), Err(Status::Failed)));
@@ -118,4 +136,25 @@ fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
         }
         assert_eq!(LIVE.load(Ordering::Relaxed), 0);
     }
+}
+
+#[test]
+fn provenance_native_failure_never_publishes_spans() {
+    let _fixture = FIXTURE.lock().unwrap();
+    FAULT.store(0, Ordering::Relaxed);
+    let config = Config {
+        struct_size: size_of::<Config>() as u32,
+        profile_id: 11,
+        mode_id: 30,
+        packet_frames: 240,
+        max_packet_bytes: 150,
+    };
+    let mut decoder = Ilbc::open(&config, false).unwrap();
+    let mut spans = [DecodeSpan::default(); 3];
+    assert_eq!(decoder.provenance_capacity(&[0; 150]), Ok(3));
+    assert_eq!(
+        decoder.decode_provenance(&[0; 150], &mut [0.0; 720], &mut spans),
+        Err(Status::Malformed)
+    );
+    assert_eq!(spans, [DecodeSpan::default(); 3]);
 }

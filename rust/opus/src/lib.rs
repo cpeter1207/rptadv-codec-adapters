@@ -1,10 +1,10 @@
 //! Mono 48 kHz Opus, dynamically backed by libopus. Encoding uses 20 ms units.
 //! Received duration is inspected by libopus; packet bytes are never PCM counts.
 #![deny(unsafe_op_in_unsafe_fn)]
-use rptadv_codec_contract::{Config, Descriptor, Mode, Profile, Status};
-use rptadv_codec_provider::Backend;
+use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
+use rptadv_codec_provider::{Backend, append_span};
 use std::{
-    ffi::{c_int, c_void},
+    ffi::{CStr, c_char, c_int, c_void},
     mem::size_of,
     ptr::NonNull,
 };
@@ -38,6 +38,55 @@ unsafe extern "C" {
         fec: c_int,
     ) -> c_int;
     fn opus_packet_get_nb_samples(packet: *const u8, bytes: c_int, rate: c_int) -> c_int;
+    fn opus_packet_parse(
+        packet: *const u8,
+        bytes: c_int,
+        toc: *mut u8,
+        frames: *mut *const u8,
+        sizes: *mut i16,
+        payload_offset: *mut c_int,
+    ) -> c_int;
+    fn opus_get_version_string() -> *const c_char;
+}
+
+const MAXIMUM_UNIT_BYTES: usize = 1275;
+const MAXIMUM_UNITS: usize = 48;
+const GET_FINAL_RANGE: c_int = 4031;
+
+struct PacketUnits {
+    sizes: [i16; MAXIMUM_UNITS],
+    count: usize,
+    payload_offset: usize,
+}
+
+impl PacketUnits {
+    fn parse(packet: &[u8]) -> Result<Self, Status> {
+        let bytes = c_int::try_from(packet.len()).map_err(|_| Status::Malformed)?;
+        let mut sizes = [0; MAXIMUM_UNITS];
+        let mut payload_offset = 0;
+        // SAFETY: libopus reads one complete packet and writes at most 48 frame
+        // sizes. TOC and frame pointers are optional; the sizes array is not.
+        let parsed = unsafe {
+            opus_packet_parse(
+                packet.as_ptr(),
+                bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                sizes.as_mut_ptr(),
+                &mut payload_offset,
+            )
+        };
+        let count = usize::try_from(parsed).map_err(|_| Status::Malformed)?;
+        if !(1..=MAXIMUM_UNITS).contains(&count) {
+            return Err(Status::Malformed);
+        }
+        let payload_offset = usize::try_from(payload_offset).map_err(|_| Status::Malformed)?;
+        Ok(Self {
+            sizes,
+            count,
+            payload_offset,
+        })
+    }
 }
 
 static MODE: Mode = Mode {
@@ -51,7 +100,34 @@ static MODE: Mode = Mode {
 struct Opus {
     state: NonNull<c_void>,
     encoder: bool,
+    provenance: bool,
 }
+
+impl Opus {
+    fn unit_origin(&self, bytes: usize, hybrid: bool) -> Result<u32, Status> {
+        // libopus 1.5.2 treats each 0/1-byte unit as PLC/DTX even when the
+        // containing RTP packet and the ordinary decode both succeed.
+        if bytes <= 1 {
+            return Ok(1);
+        }
+        if hybrid {
+            // Invalid redundancy can reduce the CELT portion of a hybrid
+            // unit to PLC. The pinned decoder sets a zero final range then.
+            // Zero can also arise from the entropy ranges, so do not assert
+            // either origin. A failed provenance result requires reset.
+            let mut range = 0_u32;
+            // SAFETY: this live decoder owns the just-decoded coding unit.
+            let result = unsafe {
+                opus_decoder_ctl(self.state.as_ptr(), GET_FINAL_RANGE, &mut range as *mut u32)
+            };
+            if result != 0 || range == 0 {
+                return Err(Status::Failed);
+            }
+        }
+        Ok(0)
+    }
+}
+
 impl Drop for Opus {
     fn drop(&mut self) {
         unsafe {
@@ -74,7 +150,7 @@ impl Backend for Opus {
             directions: 3,
             lookahead_frames: 312,
             maximum_frame_samples: 5760,
-            maximum_frame_bytes: 1275,
+            maximum_frame_bytes: MAXIMUM_UNIT_BYTES as u32,
             mode_count: 1,
             modes: &MODE,
         })
@@ -95,7 +171,14 @@ impl Backend for Opus {
             }
         };
         let state = NonNull::new(state).ok_or(Status::Failed)?;
-        let context = Self { state, encoder };
+        // SAFETY: libopus returns a static, nul-terminated version string.
+        let provenance =
+            !encoder && unsafe { CStr::from_ptr(opus_get_version_string()) } == c"libopus 1.5.2";
+        let context = Self {
+            state,
+            encoder,
+            provenance,
+        };
         if error != 0 {
             return Err(Status::Failed);
         }
@@ -106,7 +189,7 @@ impl Backend for Opus {
         Ok(context)
     }
     fn unit(&self) -> (usize, usize) {
-        (960, 1275)
+        (960, MAXIMUM_UNIT_BYTES)
     }
     fn drain_frames(&self) -> Result<usize, Status> {
         // OPUS_GET_LOOKAHEAD is total codec preskip and its documented finite-stream
@@ -132,7 +215,7 @@ impl Backend for Opus {
                 pcm.as_ptr(),
                 960,
                 out.as_mut_ptr(),
-                1275,
+                MAXIMUM_UNIT_BYTES as c_int,
             )
         };
         usize::try_from(encoded).map_err(|_| Status::Failed)
@@ -150,6 +233,56 @@ impl Backend for Opus {
         };
         usize::try_from(frames).map_err(|_| Status::Malformed)
     }
+    fn provenance_capacity(&self, packet: &[u8]) -> Result<usize, Status> {
+        if !self.provenance {
+            return Err(Status::Unsupported);
+        }
+        if packet.is_empty() {
+            return Ok(0);
+        }
+        Ok(PacketUnits::parse(packet)?.count)
+    }
+
+    fn decode_provenance(
+        &mut self,
+        packet: &[u8],
+        out: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<(usize, usize), Status> {
+        let units = PacketUnits::parse(packet)?;
+        let sizes = &units.sizes[..units.count];
+        let hybrid = matches!(packet[0] >> 3, 12..=15);
+        let split = hybrid && units.count > 1 && sizes.iter().any(|&bytes| bytes > 1);
+        if !split && self.decode(packet, out)? != out.len() {
+            return Err(Status::Failed);
+        }
+
+        let unit_frames = out.len() / units.count;
+        let mut packet_start = units.payload_offset;
+        let mut count = 0;
+        let mut unit = [0; MAXIMUM_UNIT_BYTES + 1];
+        // A code-0 packet preserves the mode, bandwidth and coded channel
+        // count. Each hybrid unit advances this same decoder exactly once.
+        unit[0] = packet[0] & !3;
+        for (index, &size) in sizes.iter().enumerate() {
+            let bytes = usize::try_from(size).map_err(|_| Status::Failed)?;
+            let start = index * unit_frames;
+            if split {
+                let packet_end = packet_start + bytes;
+                let wire = packet.get(packet_start..packet_end).ok_or(Status::Failed)?;
+                let framed = unit.get_mut(..=bytes).ok_or(Status::Failed)?;
+                framed[1..].copy_from_slice(wire);
+                if self.decode(framed, &mut out[start..start + unit_frames])? != unit_frames {
+                    return Err(Status::Failed);
+                }
+                packet_start = packet_end;
+            }
+            let origin = self.unit_origin(bytes, hybrid)?;
+            append_span(spans, &mut count, start, unit_frames, origin)?;
+        }
+        Ok((out.len(), count))
+    }
+
     fn conceal(&mut self, out: &mut [f32]) -> Result<(), Status> {
         // Opus PLC uses a null packet and a duration in 2.5 ms units, <=120 ms.
         if out.len() % 120 != 0 || out.len() > 5760 {

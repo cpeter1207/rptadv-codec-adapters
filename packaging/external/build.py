@@ -53,7 +53,7 @@ def archive_for(record, supplied, cache):
 def main():
     """Download or verify one release, build it, and stage its shared artifacts."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["bcg729", "ilbc", "dialogic"])
+    parser.add_argument("backend", choices=["bcg729", "ilbc", "dialogic", "spandsp"])
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument(
@@ -99,6 +99,13 @@ def main():
                 raise ValueError("released Dialogic extraction boundary changed")
             primitive = primitive.replace(old, "return state->signal * 16;")
             (temporary / "released_adpcm.inc").write_text(license_text + primitive)
+        elif args.backend == "spandsp":
+            subprocess.run(
+                ["patch", "--batch", "--forward", "--fuzz=0", "-p1"],
+                cwd=upstream,
+                input=(recipe / "decode-float.patch").read_bytes(),
+                check=True,
+            )
         build = temporary / "build"
         subprocess.run(
             [

@@ -112,6 +112,25 @@ typedef struct rptadv_codec_encode_result_v1 {
   size_t required_capacity; /**< Required bytes on output-full. */
 } rptadv_codec_encode_result_v1;
 
+/** Exhaustive coding-unit origin range; not a sample-purity claim. */
+typedef struct rptadv_codec_decode_span_v1 {
+  uint32_t offset_frames; /**< Offset relative to this decoded packet. */
+  uint32_t frame_count;   /**< Nonzero covered source PCM frames. */
+  uint32_t origin; /**< 0 PacketDecoded, 1 NativeRecovered; others invalid. */
+} rptadv_codec_decode_span_v1;
+
+/** Sized bounded decode result. Only Complete publishes frames and spans. */
+typedef struct rptadv_codec_decode_result_v1 {
+  uint32_t struct_size;         /**< Caller-supplied complete size. */
+  uint32_t reserved;            /**< Must be zero. */
+  size_t frames;                /**< Produced source PCM frames. */
+  size_t span_count;            /**< Produced exhaustive spans. */
+  size_t required_pcm_capacity; /**< Required PCM capacity, including
+                                   OutputFull. */
+  size_t
+      required_span_capacity; /**< Conservative required metadata capacity. */
+} rptadv_codec_decode_result_v1;
+
 /** Complete immutable provider table. Non-null operations are required. */
 typedef struct rptadv_codec_descriptor_v1_table {
   uint32_t struct_size;          /**< Complete table size. */
@@ -139,7 +158,31 @@ typedef struct rptadv_codec_descriptor_v1_table {
                   * Unsupported returns zero frames, without
                   * changing history or output. Output-full
                   * returns required capacity without mutation. */
+  /** Optional append-only operation. Empty packet and zero capacities probe the
+   * selected profile/mode without native processing: Complete/zero or
+   * Unsupported. Preflight checks both conservative capacities before any
+   * decoder mutation. The metadata bound is the number of coded units for iLBC
+   * and Opus, one for other audited nonempty packets, and zero for an empty
+   * probe. On OutputFull, use required_span_capacity to size the retry.
+   * Adjacent equal origins may coalesce, but preflight uses the full bound.
+   * Complete spans cover all PCM in order; callers must not
+   * publish other results. Unexpected processing failure poisons the context
+   * until successful reset. No audio-thread guarantee is added; the same
+   * exclusive non-audio owner applies.
+   */
+  int32_t (*decode_with_provenance)(void *, const uint8_t *, size_t, float *,
+                                    size_t, rptadv_codec_decode_span_v1 *,
+                                    size_t, rptadv_codec_decode_result_v1 *);
 } rptadv_codec_descriptor_v1_table;
+
+/** Minimum active descriptor prefix through conceal; older operations remain
+ * valid. */
+#define RPTADV_CODEC_DESCRIPTOR_ACTIVE_SIZE                                    \
+  offsetof(rptadv_codec_descriptor_v1_table, decode_with_provenance)
+/** Minimum descriptor size through the optional provenance callback. */
+#define RPTADV_CODEC_DESCRIPTOR_PROVENANCE_SIZE                                \
+  (RPTADV_CODEC_DESCRIPTOR_ACTIVE_SIZE +                                       \
+   sizeof(((rptadv_codec_descriptor_v1_table *)0)->decode_with_provenance))
 
 /** Entry point: provider DSO and contexts must outlive all borrowed table use.
  */

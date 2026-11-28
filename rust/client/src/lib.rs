@@ -24,6 +24,31 @@ type RawPacket = abi::rptadv_codec_packet_info_v1;
 /// Installed neutral result layout shared with the external IAX client table.
 pub use abi::rptadv_codec_encode_result_v1 as EncodeResultRaw;
 type RawEncoded = EncodeResultRaw;
+type RawDecoded = abi::rptadv_codec_decode_result_v1;
+/// Caller-owned exhaustive source-frame origins: 0 PacketDecoded, 1 NativeRecovered.
+pub use abi::rptadv_codec_decode_span_v1 as DecodeSpan;
+const DESCRIPTOR_ACTIVE_SIZE: usize = std::mem::offset_of!(RawDescriptor, decode_with_provenance);
+const DESCRIPTOR_PROVENANCE_SIZE: usize = size_of::<RawDescriptor>();
+
+/// Completed decode counts; only these prefixes of caller storage are valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodeResult {
+    /// Decoded source PCM frame count.
+    pub frames: usize,
+    /// Exhaustive ordered origin span count.
+    pub span_count: usize,
+}
+
+/// Value-free provenance failure with both conservative retry capacities.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodeError {
+    /// Provider status, never interpreted as permission to conceal again.
+    pub status: Status,
+    /// Required source PCM capacity.
+    pub required_pcm_capacity: usize,
+    /// Required origin span capacity.
+    pub required_span_capacity: usize,
+}
 
 /// Stable neutral identity, independent of any protocol format bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -328,7 +353,11 @@ impl CodecCatalog {
         let mut raw = std::ptr::null_mut();
         completed(unsafe { open(&config, &mut raw) }, 0)?;
         let raw = NonNull::new(raw).ok_or_else(|| error("null codec context"))?;
-        Ok(Context { raw, provider })
+        Ok(Context {
+            raw,
+            provider,
+            poisoned: false,
+        })
     }
     /// Prepare one exclusive encoder off audio.
     pub fn encoder(
@@ -356,10 +385,22 @@ unsafe fn table(raw: *const RawDescriptor) -> Result<RawDescriptor, Error> {
     if raw.is_null() || raw as usize % std::mem::align_of::<RawDescriptor>() != 0 {
         return Err(error("provider table pointer"));
     }
-    if unsafe { raw.cast::<u32>().read() } < size_of::<RawDescriptor>() as u32 {
+    let size = unsafe { raw.cast::<u32>().read() } as usize;
+    if size < DESCRIPTOR_ACTIVE_SIZE {
         return Err(error("provider table size"));
     }
-    let api = unsafe { *raw };
+    // Copy only the validated active prefix; an older allocation has no tail.
+    let mut api = RawDescriptor::default();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            raw.cast::<u8>(),
+            (&mut api as *mut RawDescriptor).cast::<u8>(),
+            DESCRIPTOR_ACTIVE_SIZE,
+        );
+        if size >= DESCRIPTOR_PROVENANCE_SIZE {
+            api.decode_with_provenance = std::ptr::addr_of!((*raw).decode_with_provenance).read();
+        }
+    }
     if api.abi_version != 1
         || api.capability != *b"rptadv.codec.v1\0"
         || api.profile_count.is_none()
@@ -419,6 +460,7 @@ unsafe fn copy_profile(raw: &RawProfile) -> Result<Profile, Error> {
     })
 }
 struct Context {
+    poisoned: bool,
     raw: NonNull<c_void>,
     provider: Arc<Provider>,
 }
@@ -429,7 +471,9 @@ impl Context {
         completed(
             unsafe { (self.provider.api.reset.unwrap())(self.raw.as_ptr()) },
             0,
-        )
+        )?;
+        self.poisoned = false;
+        Ok(())
     }
 }
 impl Drop for Context {
@@ -516,6 +560,80 @@ impl Encoder {
 /// Independent, non-real-time decoder owner.
 pub struct Decoder(Context);
 impl Decoder {
+    /// Verify this selected profile/mode supports provenance without decoding audio.
+    pub fn require_provenance(&mut self) -> Result<(), DecodeError> {
+        self.decode_with_provenance(&[], &mut [], &mut [])
+            .map(|_| ())
+    }
+
+    /// Decode once with caller-owned exhaustive spans, without allocating.
+    /// Never invokes decode_recovering, conceal, automatic reset, or a second decode.
+    pub fn decode_with_provenance(
+        &mut self,
+        packet: &[u8],
+        pcm: &mut [f32],
+        spans: &mut [DecodeSpan],
+    ) -> Result<DecodeResult, DecodeError> {
+        let failure = |status, raw: &RawDecoded| DecodeError {
+            status,
+            required_pcm_capacity: raw.required_pcm_capacity,
+            required_span_capacity: raw.required_span_capacity,
+        };
+        let mut raw = RawDecoded {
+            struct_size: size_of::<RawDecoded>() as u32,
+            ..Default::default()
+        };
+        if self.0.poisoned {
+            return Err(failure(Status::Failed, &raw));
+        }
+        let Some(decode) = self.0.provider.api.decode_with_provenance else {
+            return Err(failure(Status::Unsupported, &raw));
+        };
+        let code = unsafe {
+            decode(
+                self.0.raw.as_ptr(),
+                packet.as_ptr(),
+                packet.len(),
+                pcm.as_mut_ptr(),
+                pcm.len(),
+                spans.as_mut_ptr(),
+                spans.len(),
+                &mut raw,
+            )
+        };
+        // Even failures must preserve the sized record and publish no PCM/spans.
+        // NeedInput is not a decode status: accepting it could permit a retry after
+        // a provider advanced state without publishing a complete result.
+        if (raw.struct_size as usize) < size_of::<RawDecoded>()
+            || raw.reserved != 0
+            || (code != 0 && (raw.frames != 0 || raw.span_count != 0 || code == 1))
+        {
+            self.0.poisoned = true;
+            return Err(failure(Status::Failed, &raw));
+        }
+        if code != 0 {
+            let status = Status::from_raw(code);
+            self.0.poisoned |= status == Status::Failed;
+            return Err(failure(status, &raw));
+        }
+        let valid = raw.frames <= pcm.len()
+            && raw.frames == raw.required_pcm_capacity
+            && raw.span_count <= spans.len()
+            && raw.span_count <= raw.required_span_capacity
+            && raw.required_span_capacity <= spans.len()
+            && (!packet.is_empty()
+                || (raw.frames == 0 && raw.span_count == 0 && raw.required_span_capacity == 0))
+            && validate_spans(&spans[..raw.span_count], raw.frames);
+        if !valid {
+            self.0.poisoned = true;
+            return Err(failure(Status::Failed, &raw));
+        }
+        Ok(DecodeResult {
+            frames: raw.frames,
+            span_count: raw.span_count,
+        })
+    }
+
     /// Preserve native damaged-packet recovery, then request explicit native
     /// PLC only if decode reports malformed input with a known source span.
     /// Zero means the codec could not supply that span; the caller uses its ring.
@@ -532,6 +650,9 @@ impl Decoder {
     /// Unsupported spans return zero samples and leave shared-ring fallback to
     /// the caller; successful native output must not be concealed a second time.
     pub fn conceal(&mut self, requested: u32, pcm: &mut [f32]) -> Result<usize, Error> {
+        if self.0.poisoned {
+            return Err(error("poisoned decoder"));
+        }
         let mut frames = 0;
         let code = unsafe {
             (self.0.provider.api.conceal.unwrap())(
@@ -575,6 +696,9 @@ impl Decoder {
     }
     /// Decode the entire compressed packet before any PCM overlap trimming.
     pub fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+        if self.0.poisoned {
+            return Err(error("poisoned decoder"));
+        }
         let mut frames = 0;
         completed(
             unsafe {
@@ -598,6 +722,20 @@ impl Decoder {
     pub fn reset(&mut self) -> Result<(), Error> {
         self.0.reset()
     }
+}
+
+fn validate_spans(spans: &[DecodeSpan], frames: usize) -> bool {
+    let mut end = 0u32;
+    for span in spans {
+        if span.origin > 1 || span.frame_count == 0 || span.offset_frames != end {
+            return false;
+        }
+        let Some(next) = end.checked_add(span.frame_count) else {
+            return false;
+        };
+        end = next;
+    }
+    end as usize == frames
 }
 
 #[cfg(test)]

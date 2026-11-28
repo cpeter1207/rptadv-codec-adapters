@@ -1,3 +1,10 @@
+rptadv-codec-adapters (0.1.0~alpha2-1.deb13) unstable; urgency=medium
+
+  * Report decode provenance for audited packet audio on the existing ABI.
+  * Preserve receive headroom in the Speex and SpanDSP providers.
+
+ -- Codex <codex@localhost>  Sat, 28 Nov 2026 18:45:00 +0000
+
 rptadv-codec-adapters (0.1.0~alpha1-1.deb13) unstable; urgency=medium
 
   * Establish versioned protocol-neutral codec provider contract.

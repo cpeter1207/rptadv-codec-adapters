@@ -34,7 +34,7 @@ unsafe extern "C" {
     fn speex_encoder_ctl(state: *mut c_void, request: c_int, value: *mut c_void) -> c_int;
     fn speex_decoder_ctl(state: *mut c_void, request: c_int, value: *mut c_void) -> c_int;
     fn speex_encode_int(state: *mut c_void, pcm: *mut i16, bits: *mut Bits) -> c_int;
-    fn speex_decode_int(state: *mut c_void, bits: *mut Bits, pcm: *mut i16) -> c_int;
+    fn speex_decode(state: *mut c_void, bits: *mut Bits, pcm: *mut f32) -> c_int;
     fn speex_bits_init(bits: *mut Bits);
     fn speex_bits_destroy(bits: *mut Bits);
     fn speex_bits_reset(bits: *mut Bits);
@@ -185,15 +185,17 @@ impl Backend for Speex {
         }
         let unit = self.unit().0;
         let count = out.len();
+        // Float decoding retains peaks above the signed 16-bit reference scale.
+        // The receiver owns headroom and limiting at its PCM boundaries.
         for frame in out.chunks_exact_mut(unit) {
-            let mut linear = [0i16; 320];
-            if unsafe { speex_decode_int(self.state.as_ptr(), &mut self.bits, linear.as_mut_ptr()) }
+            let mut linear = [0.0f32; 320];
+            if unsafe { speex_decode(self.state.as_ptr(), &mut self.bits, linear.as_mut_ptr()) }
                 != 0
             {
                 return Err(Status::Malformed);
             }
             for (sample, target) in linear.iter().zip(frame) {
-                *target = f32::from(*sample) / 32768.0;
+                *target = *sample / 32768.0;
             }
         }
         Ok(count)
@@ -220,10 +222,10 @@ impl Backend for Speex {
             return Err(Status::Unsupported);
         }
         for frame in out.chunks_exact_mut(unit) {
-            let mut linear = [0i16; 320];
+            let mut linear = [0.0f32; 320];
             // The released Speex API requests native PLC with a null bitstream.
             if unsafe {
-                speex_decode_int(
+                speex_decode(
                     self.state.as_ptr(),
                     std::ptr::null_mut(),
                     linear.as_mut_ptr(),
@@ -233,7 +235,7 @@ impl Backend for Speex {
                 return Err(Status::Failed);
             }
             for (target, sample) in frame.iter_mut().zip(linear) {
-                *target = f32::from(sample) / 32768.0;
+                *target = sample / 32768.0;
             }
         }
         Ok(())

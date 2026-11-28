@@ -32,8 +32,8 @@ extern "C" fn decoder_control(_: *mut c_void, _: c_int, _: *mut c_void) -> c_int
 extern "C" fn encode_return(_: *mut c_void, _: *mut i16, _: *mut Bits) -> c_int {
     -1
 }
-#[unsafe(export_name = "speex_decode_int")]
-extern "C" fn decode_return(_: *mut c_void, _: *mut Bits, _: *mut i16) -> c_int {
+#[unsafe(export_name = "speex_decode")]
+extern "C" fn decode_return(_: *mut c_void, _: *mut Bits, _: *mut f32) -> c_int {
     -1
 }
 

@@ -230,7 +230,7 @@ class G711(unittest.TestCase):
         api = descriptor().contents
         self.assertEqual(api.abi_version, 1)
         self.assertEqual(api.capability, b"rptadv.codec.v1")
-        self.assertEqual(api.struct_size, c.sizeof(Descriptor))
+        self.assertGreaterEqual(api.struct_size, c.sizeof(Descriptor))
         self.assertEqual(api.profile_count(), 2)
         handles = []
         self.addCleanup(lambda: [api.destroy(handle) for handle in handles])

@@ -193,7 +193,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rptadv-codec-bcg729"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-client"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "bindgen",
  "libloading",
@@ -209,11 +209,11 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-contract"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 
 [[package]]
 name = "rptadv-codec-dialogic"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-ffmpeg"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-g711"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "audio-codec-algorithms",
  "rptadv-codec-contract",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-gsm"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-ilbc"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-opus"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-pcm"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -270,14 +270,14 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-provider"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
 ]
 
 [[package]]
 name = "rptadv-codec-spandsp"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-codec-speex"
-version = "0.1.0-alpha1"
+version = "0.1.0-alpha2"
 dependencies = [
  "rptadv-codec-contract",
  "rptadv-codec-provider",

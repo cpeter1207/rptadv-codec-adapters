@@ -54,7 +54,7 @@
       "sha256": "cc053ac67e8ac4bb992f258fd94f275a7872df959f6a87763965feabfdcc9465",
       "license_evidence": ["spandsp-0.0.6/COPYING", "src/g726.c, src/g722.c and LPC10 source: LGPL-2.1"],
       "gpl2_compatible_reviewed": true,
-      "build_flags": ["dynamic libspandsp.so.2", "G726 32000 linear LEFT/RIGHT packing", "G722 64000 options=0", "LPC10 error_correction=1"],
+      "build_flags": ["dynamic libspandsp.so.2", "G726 32000 linear LEFT/RIGHT packing", "G722 64000 options=0", "librptadv_spandsp_decode.so.1 supplies float G722/G726/LPC10 decode", "LPC10 error_correction=1"],
       "formats": ["g726aal2", "g726", "g722", "lpc10"],
       "fixture_sources": ["Asterisk 20.21.0 G726/G722/LPC10 codecs and sample frames"]
     },
@@ -72,6 +72,7 @@
     {
       "backend": "ilbc",
       "release": "libilbc 2.0.2",
+      "provenance_header_sha256": "e737efda0b6a4d7eff43e81baa38660b26ac257d80a71eeecd41a62ad9afd16c",
       "url": "https://github.com/TimothyGu/libilbc/releases/download/v2.0.2/libilbc-2.0.2.tar.gz",
       "sha256": "84d5c99087a35bda3463bcb993245b4f8c28c04fe037215a5ec56570f68ce519",
       "license_evidence": ["libilbc-2.0.2/COPYING and bundled WebRTC signal-processing notices: BSD 3-clause; PATENTS file absent, no separate patent grant claimed"],

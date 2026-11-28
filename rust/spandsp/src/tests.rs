@@ -2,8 +2,8 @@ use super::*;
 
 // Return a documented short decode without replacing state allocation/free.
 // Real library signal-output equality is tested in the dynamic-provider suite.
-#[unsafe(export_name = "g726_decode")]
-extern "C" fn short_decode(_: *mut c_void, _: *mut i16, _: *const u8, _: c_int) -> c_int {
+#[unsafe(export_name = "rptadv_g726_decode_f32")]
+extern "C" fn short_decode(_: *mut c_void, _: *mut f32, _: *const u8, _: c_int) -> c_int {
     0
 }
 

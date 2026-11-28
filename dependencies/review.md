@@ -12,7 +12,9 @@ is inferred from a source license.
   its referenced PATENTS file is absent, so no separate patent grant is claimed.
 - SpanDSP 0.0.6: audited G.726, G.722 and LPC10 sources state LGPL2.1. Use the
   separately shipped libspandsp.so.2. G.726 LEFT/RIGHT preserve AAL2/RFC packing;
-  G.722 options zero uses 16 kHz PCM; LPC10 error correction must be enabled.
+  G.722 transmit uses options zero for 16 kHz PCM. Separate decoders from the
+  pinned source expose reconstructed G.722, G.726 and LPC10 audio as float
+  before signed PCM narrowing. LPC10 error correction remains enabled.
 - bcg729 1.0.4 public source headers state GPL2 or later. A current GPL3-only
   bcg729 library is not an interchangeable dependency. Package the pinned
   compatible shared library separately and verify its binary identity.
@@ -49,7 +51,8 @@ hash-verified private downloads, not redistributed in source/packages.
 
 External backends build from verified archives into qualified DSOs:
 `librptadv_bcg729_gpl2.so.0`, `librptadv_ilbc2.so.2` and
-`librptadv_dialogic.so.1`. Their upstream copyright files ship separately.
+`librptadv_dialogic.so.1`, and `librptadv_spandsp_decode.so.1`. Their upstream
+copyright files ship separately.
 The Dialogic build extracts only the released primitive before Asterisk glue;
 the one bounded negative left shift is replaced with multiplication by 16,
 preserving every output while avoiding undefined C arithmetic.
