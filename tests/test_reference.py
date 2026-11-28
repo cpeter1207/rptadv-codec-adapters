@@ -196,7 +196,7 @@ def reference(test, backend, profile, frames, mode):
     write = function(library, "speex_bits_write", I, P, P, I)
     read = function(library, "speex_bits_read_from", None, P, P, I)
     encode = function(library, "speex_encode_int", I, P, P, P)
-    decode = function(library, "speex_decode_int", I, P, P, P)
+    decode = function(library, "speex_decode", I, P, P, P)
 
     def encode_pcm(pcm, packet):
         reset(c.byref(bits_out))
@@ -205,8 +205,11 @@ def reference(test, backend, profile, frames, mode):
         return write(c.byref(bits_out), packet, 4096)
 
     def decode_packet(packet, count, pcm):
-        read(c.byref(bits_in), packet, count)
-        test.assertEqual(decode(decoder, c.byref(bits_in), pcm), 0)
+        bits = None
+        if packet is not None:
+            bits = c.byref(bits_in)
+            read(bits, packet, count)
+        test.assertEqual(decode(decoder, bits, pcm), 0)
         return frames
 
     return encode_pcm, decode_packet, False
@@ -246,9 +249,10 @@ class ReleasedReference(ProviderHarness):
                     )
                     if profile in (5, 12):
                         packing[profile] = bytes(actual[: result.encoded_bytes])
-                    expected_pcm = (
-                        (c.c_float * frames)() if floating else (c.c_int16 * frames)()
+                    decode_pcm_type = (
+                        c.c_float if floating or backend == "speex" else c.c_int16
                     )
+                    expected_pcm = (decode_pcm_type * frames)()
                     self.assertEqual(decode(expected, size, expected_pcm), frames)
                     actual_pcm = (c.c_float * frames)()
                     count = c.c_size_t()
@@ -269,6 +273,78 @@ class ReleasedReference(ProviderHarness):
         self.assertEqual(
             packing[5], bytes((b >> 4) | ((b & 15) << 4) for b in packing[12])
         )
+
+    def test_speex_receive_preserves_hot_pcm_and_native_concealment(self):
+        """Speex reconstruction can exceed the signed PCM rails in NB and WB."""
+        for profile, rate, frames in ((10, 8000, 160), (15, 16000, 320)):
+            with self.subTest(rate=rate):
+                _, api, (encoder, decoder) = self.api("speex", profile, frames)
+                _, decode, _ = reference(self, "speex", profile, frames, 0)
+                packet = (c.c_uint8 * 4096)()
+                actual = (c.c_float * frames)()
+                expected = (c.c_float * frames)()
+                count = c.c_size_t()
+                actual_peak = reference_peak = 0.0
+                same_packets = True
+                step = math.tau * 997 / rate
+                for offset in range(0, rate, frames):
+                    samples = (c.c_float * frames)(
+                        *(
+                            int(32700 * math.sin((offset + i) * step)) / 32768
+                            for i in range(frames)
+                        )
+                    )
+                    encoded = Encoded(struct_size=c.sizeof(Encoded))
+                    self.assertEqual(
+                        api.encode(
+                            encoder,
+                            samples,
+                            frames,
+                            packet,
+                            len(packet),
+                            0,
+                            c.byref(encoded),
+                        ),
+                        0,
+                    )
+                    self.assertGreater(encoded.encoded_bytes, 0)
+                    self.assertEqual(
+                        decode(packet, encoded.encoded_bytes, expected), frames
+                    )
+                    self.assertEqual(
+                        api.decode(
+                            decoder,
+                            packet,
+                            encoded.encoded_bytes,
+                            actual,
+                            frames,
+                            c.byref(count),
+                        ),
+                        0,
+                    )
+                    self.assertEqual(count.value, frames)
+                    native = [sample / 32768 for sample in expected]
+                    same_packets &= list(actual) == native
+                    actual_peak = max(actual_peak, max(map(abs, actual)))
+                    reference_peak = max(reference_peak, max(map(abs, native)))
+                self.assertGreater(
+                    reference_peak, 1.05, "the native test vector must reach the rails"
+                )
+                self.assertEqual(
+                    actual_peak,
+                    reference_peak,
+                    "decoder must preserve native overrange peaks",
+                )
+                self.assertTrue(
+                    same_packets,
+                    "all decoded samples must match the native float result",
+                )
+                self.assertEqual(
+                    api.conceal(decoder, frames, actual, frames, c.byref(count)), 0
+                )
+                self.assertEqual(count.value, frames)
+                self.assertEqual(decode(None, 0, expected), frames)
+                self.assertEqual(list(actual), [sample / 32768 for sample in expected])
 
     def test_g723_matches_ffmpeg_command_output(self):
         """Use the separate released command, not provider glue, as the oracle."""
