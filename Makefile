@@ -67,7 +67,7 @@ test: all sources-check
 
 abi-check: all
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude tests/abi_header_smoke.c -Lbuild -lrptadv_codec_g711 -Wl,-rpath,'$$ORIGIN' -o build/abi-header-smoke
-	./build/abi-header-smoke
+	LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH" ./build/abi-header-smoke
 
 lint:
 	$(CARGO) fmt --all -- --check
