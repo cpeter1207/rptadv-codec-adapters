@@ -93,7 +93,15 @@ impl Backend for Probe {
         out: &mut [f32],
         spans: &mut [DecodeSpan],
     ) -> Result<(usize, usize), Status> {
-        decode_packet(self, packet, out, spans)
+        match self.0 {
+            14 => Ok((out.len() - 1, 0)),
+            15 => Ok((out.len(), spans.len() + 1)),
+            16 => {
+                spans[0] = DecodeSpan::default();
+                Ok((out.len(), 1))
+            }
+            _ => decode_packet(self, packet, out, spans),
+        }
     }
     fn conceal(&mut self, out: &mut [f32]) -> Result<(), Status> {
         if self.0 == 11 {
@@ -393,6 +401,105 @@ fn provenance_span_validation_rejects_invalid_coverage() {
     ] {
         assert!(!valid_spans(&[span], 8));
     }
+    assert!(!valid_spans(
+        &[
+            DecodeSpan {
+                frame_count: u32::MAX,
+                ..good
+            },
+            DecodeSpan {
+                offset_frames: u32::MAX,
+                ..good
+            },
+        ],
+        u32::MAX as usize,
+    ));
     assert!(!valid_spans(&[good, good], 16));
     assert!(!valid_spans(&[], 8));
+}
+
+#[test]
+fn malformed_native_provenance_results_poison_without_publishing_counts() {
+    for mode in 14..=16 {
+        let mut owner = context(mode, false);
+        let mut result = DecodeResult::default();
+        assert_eq!(
+            provenance_block(
+                &mut owner,
+                &[0; 8],
+                &mut [0.0; 8],
+                &mut [DecodeSpan::default(); 1],
+                &mut result
+            ),
+            Status::Failed
+        );
+        assert_eq!((result.frames, result.span_count), (0, 0));
+        assert!(owner.poisoned);
+    }
+}
+
+#[test]
+fn provenance_coalescing_preserves_gaps_and_rejects_empty_or_unknown_origins() {
+    let mut spans = [DecodeSpan::default(); 2];
+    let mut count = 0;
+    assert_eq!(
+        append_span(&mut spans, &mut count, 0, 0, 0),
+        Err(Status::Failed)
+    );
+    assert_eq!(
+        append_span(&mut spans, &mut count, 0, 8, 2),
+        Err(Status::Failed)
+    );
+    assert_eq!(count, 0);
+    append_span(&mut spans, &mut count, 0, 7, 0).unwrap();
+    append_span(&mut spans, &mut count, 8, 7, 0).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(spans[0].frame_count, 7);
+    assert_eq!(spans[1].offset_frames, 8);
+    assert!(!valid_spans(&spans, 15));
+}
+
+// Single-direction stand-in for a backend that cannot characterize its PLC.
+struct Unaudited;
+
+impl Backend for Unaudited {
+    const COUNT: usize = Probe::COUNT;
+    fn profile(index: usize) -> Option<Profile> {
+        Probe::profile(index)
+    }
+    fn open(_: &Config, _: bool) -> Result<Self, Status> {
+        Ok(Self)
+    }
+    fn unit(&self) -> (usize, usize) {
+        Probe(0).unit()
+    }
+    fn inspect(&self, packet: &[u8]) -> Result<u32, Status> {
+        Probe(0).inspect(packet)
+    }
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, Status> {
+        Probe(0).encode(pcm, out)
+    }
+    fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize, Status> {
+        Probe(0).decode(packet, out)
+    }
+    fn reset(&mut self) -> Result<(), Status> {
+        Ok(())
+    }
+}
+
+#[test]
+fn provenance_backend_defaults_preserve_unaudited_pcm() {
+    let mut backend = Unaudited;
+    let mut pcm = [0.75; 8];
+    let mut spans = [DecodeSpan::default()];
+    assert_eq!(
+        backend.provenance_capacity(&[0; 8]),
+        Err(Status::Unsupported)
+    );
+    assert_eq!(
+        backend.decode_provenance(&[0; 8], &mut pcm, &mut spans),
+        Err(Status::Unsupported)
+    );
+    assert_eq!(pcm, [0.75; 8]);
+    assert_eq!(spans, [DecodeSpan::default()]);
 }

@@ -38,6 +38,16 @@ fn initialize() -> i16 {
     }
 }
 
+#[unsafe(export_name = "WebRtcIlbcfix_version")]
+unsafe extern "C" fn version(output: *mut std::ffi::c_char) {
+    let version = if FAULT.load(Ordering::Relaxed) == 14 {
+        b"2.0.1\0"
+    } else {
+        b"2.0.2\0"
+    };
+    // The declared native caller passes writable storage for the version string.
+    unsafe { std::ptr::copy_nonoverlapping(version.as_ptr(), output.cast(), version.len()) };
+}
 #[unsafe(export_name = "WebRtcIlbcfix_EncoderCreate")]
 unsafe extern "C" fn encoder_create(out: *mut *mut c_void) -> i16 {
     unsafe { create(out) }
@@ -94,7 +104,7 @@ fn failed_native_contexts_and_results_preserve_lifetime_and_status() {
             packet_frames: frames as u32,
             max_packet_bytes: 65503,
         };
-        for fault in [1, 2, 7] {
+        for fault in [1, 2, 7, 14] {
             FAULT.store(fault, Ordering::Relaxed);
             for encoder in [true, false] {
                 assert!(matches!(Ilbc::open(&config, encoder), Err(Status::Failed)));

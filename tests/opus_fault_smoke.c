@@ -99,6 +99,8 @@ int opus_decoder_ctl(OpusDecoder *state, int request, ...) {
   va_start(arguments, request);
   opus_uint32 *range = va_arg(arguments, opus_uint32 *);
   va_end(arguments);
+  if (fault == 11)
+    return OPUS_INTERNAL_ERROR;
   int result = control(state, request, range);
   if (fault == 7 && result == OPUS_OK)
     *range = 0;
@@ -116,9 +118,22 @@ opus_int32 opus_encode_float(OpusEncoder *state, const float *pcm, int frames,
   return OPUS_INTERNAL_ERROR;
 }
 
+int opus_packet_parse(const unsigned char *packet, opus_int32 length,
+                      unsigned char *toc, const unsigned char *frames[48],
+                      opus_int16 sizes[48], int *offset) {
+  if (fault == 10)
+    return 0;
+  int (*parse)(const unsigned char *, opus_int32, unsigned char *,
+               const unsigned char **, opus_int16 *, int *) =
+      dlsym(native, "opus_packet_parse");
+  return parse(packet, length, toc, frames, sizes, offset);
+}
+
 int opus_decode_float(OpusDecoder *state, const unsigned char *packet,
                       opus_int32 bytes, float *pcm, int maximum, int fec) {
   ++calls;
+  if (fault == 12)
+    return maximum - 1;
   if (fault >= 7) {
     int (*decode)(OpusDecoder *, const unsigned char *, opus_int32, float *,
                   int, int) = dlsym(native, "opus_decode_float");
@@ -228,6 +243,32 @@ int main(int argc, char **argv) {
   assert(calls == 3 && decoded.frames == 960 && decoded.span_count == 1);
   assert(span.offset_frames == 0 && span.frame_count == 960 &&
          span.origin == 0);
+
+  fault = 10;
+  assert(api->reset(decoder) == RPTADV_CODEC_COMPLETE);
+  calls = 0;
+  assert(api->decode_with_provenance(decoder, hybrid, sizeof(hybrid), pcm, 960,
+                                     &span, 1,
+                                     &decoded) == RPTADV_CODEC_MALFORMED);
+  assert(calls == 0 && decoded.frames == 0 && decoded.span_count == 0);
+
+  /* Reject a failed final-range query and short native results from both
+   * a whole-packet decode and a split aggregated hybrid packet. */
+  for (fault = 11; fault <= 12; ++fault) {
+    assert(api->reset(decoder) == RPTADV_CODEC_COMPLETE);
+    assert(api->decode_with_provenance(decoder, hybrid, sizeof(hybrid), pcm,
+                                       960, &span, 1,
+                                       &decoded) == RPTADV_CODEC_FAILED);
+    assert(decoded.frames == 0 && decoded.span_count == 0);
+  }
+  fault = 12;
+  assert(api->reset(decoder) == RPTADV_CODEC_COMPLETE);
+  const uint8_t aggregate[] = {0x79, 0, 0, 0, 0};
+  rptadv_codec_decode_span_v1 aggregate_spans[2] = {0};
+  assert(api->decode_with_provenance(decoder, aggregate, sizeof(aggregate), pcm,
+                                     1920, aggregate_spans, 2,
+                                     &decoded) == RPTADV_CODEC_FAILED);
+  assert(decoded.frames == 0 && decoded.span_count == 0);
 
   api->destroy(encoder);
   api->destroy(decoder);

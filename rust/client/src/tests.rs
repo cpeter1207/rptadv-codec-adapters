@@ -599,6 +599,19 @@ fn provenance_validates_exhaustive_unit_ranges() {
             8
         ));
     }
+    assert!(!validate_spans(
+        &[
+            DecodeSpan {
+                frame_count: u32::MAX,
+                ..good
+            },
+            DecodeSpan {
+                offset_frames: u32::MAX,
+                ..good
+            },
+        ],
+        u32::MAX as usize
+    ));
     assert!(!validate_spans(&[good], 5));
 }
 
@@ -609,7 +622,7 @@ unsafe extern "C" fn provenance_invalid_result(
     _: *mut f32,
     _: usize,
     spans: *mut DecodeSpan,
-    _: usize,
+    span_capacity: usize,
     out: *mut RawDecoded,
 ) -> i32 {
     SCRIPT.with_borrow_mut(|script| {
@@ -638,10 +651,26 @@ unsafe extern "C" fn provenance_invalid_result(
             8 => span.origin = 2,
             9 => span.offset_frames = 1,
             10 => span.frame_count = 1,
+            11 => result.frames = 0,
+            12 => {
+                result.frames = 0;
+                result.span_count = 0;
+            }
+            13 => {
+                result.frames = 0;
+                result.required_pcm_capacity = 0;
+            }
+            14 => {
+                result.frames = 0;
+                result.required_pcm_capacity = 0;
+                result.span_count = 0;
+            }
             _ => {}
         }
         unsafe {
-            spans.write(span);
+            if span_capacity != 0 {
+                spans.write(span);
+            }
             out.write(result);
         }
         script.decode_code
@@ -650,7 +679,7 @@ unsafe extern "C" fn provenance_invalid_result(
 
 #[test]
 fn provenance_invalid_results_poison_without_publishing_or_concealing() {
-    for code in 1..=10 {
+    for (code, capacity) in (1..=10).map(|code| (code, 1)).chain([(4, 2)]) {
         let mut owner = catalog();
         api(&mut owner).decode_with_provenance = Some(provenance_invalid_result);
         let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
@@ -658,9 +687,10 @@ fn provenance_invalid_results_poison_without_publishing_or_concealing() {
             code,
             ..Default::default()
         });
+        let mut spans = [DecodeSpan::default(); 2];
         assert_eq!(
             decoder
-                .decode_with_provenance(&[0; 2], &mut [0.0; 2], &mut [DecodeSpan::default()])
+                .decode_with_provenance(&[0; 2], &mut [0.0; 2], &mut spans[..capacity])
                 .unwrap_err()
                 .status,
             Status::Failed
@@ -669,6 +699,10 @@ fn provenance_invalid_results_poison_without_publishing_or_concealing() {
             decoder.require_provenance().unwrap_err().status,
             Status::Failed
         );
+        let mut untouched = [0.75; 2];
+        assert!(decoder.decode(&[0; 2], &mut untouched).is_err());
+        assert!(decoder.conceal(2, &mut untouched).is_err());
+        assert_eq!(untouched, [0.75; 2]);
         SCRIPT.with_borrow(|script| assert_eq!(script.calls, ["provenance"]));
         decoder.reset().unwrap();
     }
@@ -676,7 +710,7 @@ fn provenance_invalid_results_poison_without_publishing_or_concealing() {
 
 #[test]
 fn provenance_failure_cannot_publish_nonzero_counts_or_bad_sized_result() {
-    for (code, decode_code) in [(0, 2), (1, 3), (2, 4), (0, 1)] {
+    for (code, decode_code) in [(0, 2), (1, 3), (2, 4), (11, 2), (12, 1)] {
         let mut owner = catalog();
         api(&mut owner).decode_with_provenance = Some(provenance_invalid_result);
         let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
@@ -692,6 +726,28 @@ fn provenance_failure_cannot_publish_nonzero_counts_or_bad_sized_result() {
                 .status,
             Status::Failed
         );
+    }
+}
+
+#[test]
+fn provenance_probe_rejects_nonempty_success_records() {
+    for code in [0, 13, 14] {
+        let mut owner = catalog();
+        api(&mut owner).decode_with_provenance = Some(provenance_invalid_result);
+        let mut decoder = owner.decoder(ProfileId::G711Mu, 0, 160, 160).unwrap();
+        SCRIPT.set(Script {
+            code,
+            ..Default::default()
+        });
+        let error = decoder
+            .decode_with_provenance(&[], &mut [0.0; 2], &mut [DecodeSpan::default()])
+            .unwrap_err();
+        assert_eq!(error.status, Status::Failed);
+        assert_eq!(
+            decoder.require_provenance().unwrap_err().status,
+            Status::Failed
+        );
+        SCRIPT.with_borrow(|script| assert_eq!(script.calls, ["provenance"]));
     }
 }
 

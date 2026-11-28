@@ -338,6 +338,7 @@ class NativeProfiles(ProviderHarness):
                     api.inspect(decoder, encoded, len(packet), c.byref(info)), 0
                 )
                 self.assertEqual(info.frames, fixture["frames"])
+                self.assertTrue(library)
                 decoded = (c.c_float * fixture["frames"])()
                 count = c.c_size_t()
                 self.assertEqual(
@@ -371,7 +372,6 @@ class NativeProfiles(ProviderHarness):
                     api.inspect(decoder, output, result.encoded_bytes, c.byref(info)), 0
                 )
                 self.assertEqual(info.frames, fixture["frames"])
-                self.assertTrue(library)
 
     def test_profile_dialogic_exact_asterisk_arithmetic(self):
         library, api, (encoder, decoder) = self.api("dialogic", 6, 2)
@@ -635,6 +635,70 @@ class NativeProvenance(ProviderHarness):
                     ),
                     (0, 0, 0, 0, 0),
                 )
+
+    def test_audited_single_span_providers_publish_packet_decoded_pcm(self):
+        for backend, profile, frames, _, mode, _ in PROFILES:
+            if profile not in {1, 2, 3, 5, 7, 12, 13, 14}:
+                continue
+            with self.subTest(profile=profile):
+                _, provenance, (encoder, decoder) = self.provenance_api(
+                    backend, profile, frames, mode
+                )
+                _, api, (_, ordinary_decoder) = self.api(backend, profile, frames, mode)
+                packet = (c.c_uint8 * 4096)()
+                source = (c.c_float * frames)(
+                    *(0.6 * math.sin(i * 0.071) for i in range(frames))
+                )
+                encoded = Encoded(struct_size=c.sizeof(Encoded))
+                self.assertEqual(
+                    api.encode(
+                        encoder,
+                        source,
+                        frames,
+                        packet,
+                        len(packet),
+                        0,
+                        c.byref(encoded),
+                    ),
+                    0,
+                )
+                self.assertGreater(encoded.encoded_bytes, 0)
+                actual = (c.c_float * frames)()
+                expected = (c.c_float * frames)()
+                spans = (DecodeSpan * 1)()
+                result = DecodeResult(struct_size=c.sizeof(DecodeResult))
+                self.assertEqual(
+                    provenance.decode_with_provenance(
+                        decoder,
+                        packet,
+                        encoded.encoded_bytes,
+                        actual,
+                        frames,
+                        spans,
+                        1,
+                        c.byref(result),
+                    ),
+                    0,
+                )
+                self.assertEqual((result.frames, result.span_count), (frames, 1))
+                span = spans[0]
+                self.assertEqual(
+                    (span.offset_frames, span.frame_count, span.origin), (0, frames, 0)
+                )
+                count = c.c_size_t()
+                self.assertEqual(
+                    api.decode(
+                        ordinary_decoder,
+                        packet,
+                        encoded.encoded_bytes,
+                        expected,
+                        frames,
+                        c.byref(count),
+                    ),
+                    0,
+                )
+                self.assertEqual(count.value, frames)
+                self.assertEqual(list(actual), list(expected))
 
     def test_opus_provenance_matches_whole_native_decode(self):
         # dependencies/codecs.json pins Xiph.Org Opus 1.5.2. Require that
