@@ -11,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseArtifacts(unittest.TestCase):
+    def test_codec_package_supersedes_initial_release(self):
+        heading = (ROOT / "debian/changelog").read_text().splitlines()[0]
+        version = heading.split()[1].strip("()")
+        self.assertEqual(
+            subprocess.run(
+                ["dpkg", "--compare-versions", version, "gt", "0.1.0~alpha1-1.deb13"],
+                check=False,
+            ).returncode,
+            0,
+            f"{version} cannot replace the released ABI without decode provenance",
+        )
+
     def test_release_stages_every_declared_package_and_tracked_source(self):
         control = (ROOT / "debian/control").read_text()
         packages = [
@@ -74,11 +86,11 @@ class ReleaseArtifacts(unittest.TestCase):
             for name in expected:
                 self.assertEqual((staged / name).read_text(), name)
             with tarfile.open(
-                root / "build/rptadv-codec-adapters-0.1.0-alpha1.tar.gz"
+                root / "build/rptadv-codec-adapters-0.1.0-alpha2.tar.gz"
             ) as archive:
                 names = archive.getnames()
                 readme = archive.extractfile(
-                    "rptadv-codec-adapters-0.1.0-alpha1/README.md"
+                    "rptadv-codec-adapters-0.1.0-alpha2/README.md"
                 )
                 self.assertEqual(readme.read(), b"tracked source\n")
                 self.assertFalse(
