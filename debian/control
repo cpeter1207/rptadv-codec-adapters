@@ -47,7 +47,7 @@ Package: librptadv-codec-spandsp1
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: protocol-neutral G726, G722 and LPC10 providers
- Independent shared provider using the released dynamic SpanDSP library.
+ Shared SpanDSP provider with separate floating-point decoders.
 
 Package: librptadv-codec-bcg7291
 Architecture: any

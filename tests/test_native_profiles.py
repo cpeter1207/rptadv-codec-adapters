@@ -5,6 +5,7 @@ import json
 import math
 import os
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 from test_g711 import Config, Descriptor, Encoded, Packet, ProfileInfo
@@ -52,6 +53,94 @@ class ProviderHarness(unittest.TestCase):
 
 
 class NativeProfiles(ProviderHarness):
+    def test_integer_encoder_pcm_saturates_without_wrapping(self):
+        extremes = (-1.4, -1.01, -1.0, -0.3, 0.0, 0.3, 1.0, 1.01, 1.4)
+        for backend, profile, frames, _, mode, _ in PROFILES:
+            if backend == "opus":
+                continue  # Opus accepts float PCM directly.
+            with self.subTest(profile=profile, mode=mode):
+                _, api, (raw_encoder, _) = self.api(backend, profile, frames, mode)
+                _, _, (bounded_encoder, _) = self.api(backend, profile, frames, mode)
+                samples = [extremes[i % len(extremes)] for i in range(frames)]
+                encoded = []
+                for encoder, pcm in (
+                    (raw_encoder, samples),
+                    (bounded_encoder, [min(1.0, max(-1.0, x)) for x in samples]),
+                ):
+                    packet = (c.c_uint8 * 4096)()
+                    result = Encoded(struct_size=c.sizeof(Encoded))
+                    self.assertEqual(
+                        api.encode(
+                            encoder,
+                            (c.c_float * frames)(*pcm),
+                            frames,
+                            packet,
+                            len(packet),
+                            0,
+                            c.byref(result),
+                        ),
+                        0,
+                    )
+                    self.assertEqual(result.consumed_frames, frames)
+                    self.assertGreater(result.encoded_bytes, 0)
+                    encoded.append(bytes(packet[: result.encoded_bytes]))
+                self.assertEqual(*encoded)
+
+    def test_loud_decoded_tones_keep_their_polarity_across_packets(self):
+        for backend, profile, frames, _, mode, _ in PROFILES:
+            rate = {13: 16000, 14: 16000, 15: 16000, 16: 48000}.get(profile, 8000)
+            for hz in (431, 941):
+                with self.subTest(profile=profile, mode=mode, tone_hz=hz):
+                    _, api, (encoder, decoder) = self.api(
+                        backend, profile, frames, mode
+                    )
+                    phase_step = math.tau * hz / rate
+                    decoded = []
+                    for block in range(80):
+                        pcm = (c.c_float * frames)(
+                            *(
+                                0.999 * math.sin(phase_step * (block * frames + i))
+                                for i in range(frames)
+                            )
+                        )
+                        packet = (c.c_uint8 * 4096)()
+                        encoded = Encoded(struct_size=c.sizeof(Encoded))
+                        self.assertEqual(
+                            api.encode(
+                                encoder,
+                                pcm,
+                                frames,
+                                packet,
+                                len(packet),
+                                0,
+                                c.byref(encoded),
+                            ),
+                            0,
+                        )
+                        self.assertGreater(encoded.encoded_bytes, 0)
+                        out = (c.c_float * frames)()
+                        count = c.c_size_t()
+                        self.assertEqual(
+                            api.decode(
+                                decoder,
+                                packet,
+                                encoded.encoded_bytes,
+                                out,
+                                frames,
+                                c.byref(count),
+                            ),
+                            0,
+                        )
+                        self.assertEqual(count.value, frames)
+                        decoded.extend(out)
+                    steady = decoded[2 * frames :]
+                    self.assertTrue(all(math.isfinite(value) for value in steady))
+                    self.assertGreater(max(steady), 0.1)
+                    self.assertLess(min(steady), -0.1)
+                    # A signed-wrap impulse crosses most of full scale in one
+                    # sample, incompatible with these continuous test tones.
+                    self.assertLess(max(abs(b - a) for a, b in pairwise(steady)), 1.65)
+
     def test_profile_tables_and_invalid_configuration(self):
         """Every advertised profile describes a real, resettable directional pair."""
         found = set()

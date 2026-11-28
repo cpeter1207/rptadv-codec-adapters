@@ -268,7 +268,13 @@ class ReleasedReference(ProviderHarness):
                         if floating
                         else [x / 32768 for x in expected_pcm]
                     )
-                    self.assertEqual(list(actual_pcm), values)
+                    if profile == 8:
+                        # LPC10 now returns its reconstructed float waveform
+                        # without the old final truncation to signed PCM.
+                        for sample, quantized in zip(actual_pcm, values, strict=True):
+                            self.assertLessEqual(abs(sample - quantized), 1 / 32768)
+                    else:
+                        self.assertEqual(list(actual_pcm), values)
         self.assertNotEqual(packing[5], packing[12])
         self.assertEqual(
             packing[5], bytes((b >> 4) | ((b & 15) << 4) for b in packing[12])

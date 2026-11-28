@@ -1,0 +1,7 @@
+{
+  global:
+    rptadv_g722_decoder_create; rptadv_g722_decoder_destroy; rptadv_g722_decode_f32;
+    rptadv_g726_decoder_create; rptadv_g726_decoder_destroy; rptadv_g726_decode_f32;
+    rptadv_lpc10_decoder_create; rptadv_lpc10_decoder_destroy; rptadv_lpc10_decode_f32;
+  local: *;
+};

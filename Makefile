@@ -17,9 +17,11 @@ COVERAGE_EXCLUDE ?= a^
 RUST_SOURCES := $(shell find rust -type f \( -name '*.rs' -o -name '*.c' -o -name 'Cargo.toml' \))
 TEST_C_SOURCES := $(wildcard tests/*.c rust/client/tests/*.c)
 EXTERNAL_SOURCES := $(shell find packaging/external -type f ! -name '*.pyc')
+export RPTADV_CODEC_INCLUDE ?= $(CURDIR)/include
 export RPTADV_CODEC_BACKEND_LIBDIR ?= $(CURDIR)/build/backends/lib
 export RPTADV_CODEC_ILBC_INCLUDE ?= $(RPTADV_CODEC_BACKEND_LIBDIR)/../include
-export LD_LIBRARY_PATH := $(RPTADV_CODEC_BACKEND_LIBDIR)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+export RPTADV_CODEC_SPANDSP_LIBDIR := $(CURDIR)/build/spandsp/lib
+export LD_LIBRARY_PATH := $(RPTADV_CODEC_SPANDSP_LIBDIR):$(RPTADV_CODEC_BACKEND_LIBDIR)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
 
 .PHONY: all external backend-check sources-check test abi-check lint static-analysis docs quality install install-check coverage coverage-foundations coverage-codecs coverage-owned-c package-check package-artifact-check debian-package-check release-packages dist platform-verify clean
 
@@ -37,17 +39,22 @@ build/librptadv_codec_%.so.1: Cargo.toml Cargo.lock $(RUST_SOURCES) rust/ffmpeg/
 	readelf -d $@ | grep -F 'librptadv_codec_$*.so.1'
 	! readelf -d $@ | grep -E 'libasterisk|libportaudio|libasound|res_usbradio'
 
-backend-check:
+backend-check: build/spandsp/.built
 	test -f "$(RPTADV_CODEC_BACKEND_LIBDIR)/librptadv_bcg729_gpl2.so.0"
 	test -f "$(RPTADV_CODEC_BACKEND_LIBDIR)/librptadv_ilbc2.so.2"
 	test -f "$(RPTADV_CODEC_BACKEND_LIBDIR)/librptadv_dialogic.so.1"
+	test -f "$(RPTADV_CODEC_SPANDSP_LIBDIR)/librptadv_spandsp_decode.so.1"
 
-external: build/backends/.built
+external: build/backends/.built build/spandsp/.built
 
 build/backends/.built: dependencies/codecs.json $(EXTERNAL_SOURCES)
 	$(PYTHON) packaging/external/build.py bcg729 --prefix build/backends
 	$(PYTHON) packaging/external/build.py ilbc --prefix build/backends
 	$(PYTHON) packaging/external/build.py dialogic --prefix build/backends
+	touch $@
+
+build/spandsp/.built: dependencies/codecs.json $(EXTERNAL_SOURCES)
+	$(PYTHON) packaging/external/build.py spandsp --prefix build/spandsp
 	touch $@
 
 sources-check:
@@ -66,11 +73,11 @@ lint:
 	$(CARGO) fmt --all -- --check
 	ruff format --check tests packaging
 	ruff check tests packaging
-	clang-format --dry-run --Werror include/rptadv_codec.h $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c rust/ilbc/src/provenance.c packaging/external/dialogic/dialogic.c
+	clang-format --dry-run --Werror include/rptadv_codec.h $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c rust/ilbc/src/provenance.c packaging/external/dialogic/dialogic.c packaging/external/spandsp/decoder.c
 
 static-analysis:
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
-	cppcheck --enable=warning,style,performance,portability --error-exitcode=1 --force --std=c11 -Iinclude -I$(RPTADV_CODEC_ILBC_INCLUDE) $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c rust/ilbc/src/provenance.c packaging/external/dialogic/dialogic.c
+	cppcheck --enable=warning,style,performance,portability --error-exitcode=1 --force --std=c11 -Iinclude -I$(RPTADV_CODEC_ILBC_INCLUDE) $(TEST_C_SOURCES) rust/ffmpeg/src/glue.c rust/ilbc/src/provenance.c packaging/external/dialogic/dialogic.c packaging/external/spandsp/decoder.c
 
 docs:
 	mkdir -p build
@@ -87,11 +94,12 @@ install: all
 	  ln -sfn $$library.so.$(LIBVERSION) $(DESTDIR)$(LIBDIR)/$$library.so.1; \
 	  ln -sfn $$library.so.1 $(DESTDIR)$(LIBDIR)/$$library.so; \
 	done
-	cp -a "$(RPTADV_CODEC_BACKEND_LIBDIR)"/librptadv_bcg729_gpl2.so* "$(RPTADV_CODEC_BACKEND_LIBDIR)"/librptadv_ilbc2.so* "$(RPTADV_CODEC_BACKEND_LIBDIR)"/librptadv_dialogic.so* $(DESTDIR)$(LIBDIR)/
+	cp -a "$(RPTADV_CODEC_BACKEND_LIBDIR)"/librptadv_bcg729_gpl2.so* "$(RPTADV_CODEC_BACKEND_LIBDIR)"/librptadv_ilbc2.so* "$(RPTADV_CODEC_BACKEND_LIBDIR)"/librptadv_dialogic.so* "$(RPTADV_CODEC_SPANDSP_LIBDIR)"/librptadv_spandsp_decode.so* $(DESTDIR)$(LIBDIR)/
 	for backend in bcg729 ilbc dialogic; do \
 	  install -d $(DESTDIR)$(PREFIX)/share/doc/rptadv-$$backend; \
 	  install -m 0644 "$(RPTADV_CODEC_BACKEND_LIBDIR)/../share/doc/rptadv-$$backend/copyright.upstream" $(DESTDIR)$(PREFIX)/share/doc/rptadv-$$backend/; \
 	done
+	install -D -m 0644 "$(RPTADV_CODEC_SPANDSP_LIBDIR)/../share/doc/rptadv-spandsp/copyright.upstream" $(DESTDIR)$(PREFIX)/share/doc/rptadv-spandsp/copyright.upstream
 	install -m 0644 include/rptadv_codec.h $(DESTDIR)$(PREFIX)/include/rptadv-codec/
 	sed -e 's|@PREFIX@|$(PREFIX)|' -e 's|@LIBDIR@|$(LIBDIR)|' rptadv_codec.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/rptadv_codec.pc
 
@@ -101,6 +109,7 @@ install-check: all
 	$(MAKE) DESTDIR="$$stage" install; \
 	for library in $(LIBRARIES); do test -f "$$stage$(LIBDIR)/$$library.so.1"; done; \
 	test -f "$$stage$(PREFIX)/include/rptadv-codec/rptadv_codec.h"; \
+	test -f "$$stage$(LIBDIR)/librptadv_spandsp_decode.so.1"; \
 	test -z "$$(find "$$stage" -name '*.a')"; \
 	cflags=$$(PKG_CONFIG_LIBDIR="$$stage$(LIBDIR)/pkgconfig" PKG_CONFIG_SYSROOT_DIR="$$stage" pkg-config --cflags rptadv_codec); \
 	$(CC) -std=c11 -Wall -Wextra -Werror $$cflags tests/abi_header_smoke.c \
@@ -118,6 +127,9 @@ coverage:
 		$(CARGO) llvm-cov clean --workspace; \
 		CFLAGS="$$CFLAGS_x86_64_unknown_linux_gnu" \
 		$(PYTHON) packaging/external/build.py dialogic --prefix build/coverage/backends; \
+		CFLAGS="$$CFLAGS_x86_64_unknown_linux_gnu" \
+		$(PYTHON) packaging/external/build.py spandsp --prefix build/coverage/backends; \
+		export RPTADV_CODEC_SPANDSP_LIBDIR="$(CURDIR)/build/coverage/backends/lib"; \
 		export LD_LIBRARY_PATH="$(CURDIR)/build/coverage/backends/lib:$$LD_LIBRARY_PATH"; \
 		export RPTADV_CODEC_NATIVE_TEST_DIR="$(CURDIR)/build/coverage/native"; \
 		$(CARGO) build --locked --workspace --lib; \
@@ -129,8 +141,8 @@ coverage:
 		RPTADV_CODEC_G711_LIBRARY="$$CARGO_TARGET_DIR/debug/librptadv_codec_g711.so" \
 		RPTADV_CODEC_PCM_LIBRARY="$$CARGO_TARGET_DIR/debug/librptadv_codec_pcm.so" \
 		$(PYTHON) -m unittest discover -s tests; \
-		LLVM_COV_FLAGS="$${LLVM_COV_FLAGS:-} -object=$(CURDIR)/build/coverage/native/ffmpeg-fault-smoke -object=$(CURDIR)/build/coverage/backends/lib/librptadv_dialogic.so.1" \
-		$(CARGO) llvm-cov report --include-ffi --ignore-filename-regex "$(COVERAGE_EXCLUDE)|released_adpcm[.]inc" --json --output-path build/coverage/rust.json
+		LLVM_COV_FLAGS="$${LLVM_COV_FLAGS:-} -object=$(CURDIR)/build/coverage/native/ffmpeg-fault-smoke -object=$(CURDIR)/build/coverage/backends/lib/librptadv_dialogic.so.1 -object=$(CURDIR)/build/coverage/backends/lib/librptadv_spandsp_decode.so.1" \
+		$(CARGO) llvm-cov report --include-ffi --ignore-filename-regex "$(COVERAGE_EXCLUDE)|released_adpcm[.]inc|/build/external/" --json --output-path build/coverage/rust.json
 	$(PYTHON) tests/check_coverage.py build/coverage/rust.json
 
 coverage-foundations:
@@ -161,6 +173,10 @@ package-artifact-check: package-check
 	for library in $(LIBRARIES); do \
 		readelf -d "$$stage$(LIBDIR)/$$library.so.1" | grep -F "$$library.so.1"; \
 	done; \
+	readelf -d "$$stage$(LIBDIR)/librptadv_codec_spandsp.so.1" | grep -F "librptadv_spandsp_decode.so.1"; \
+	readelf -d "$$stage$(LIBDIR)/librptadv_spandsp_decode.so.1" | grep -F "librptadv_spandsp_decode.so.1"; \
+	RPTADV_CODEC_DIR="$$stage$(LIBDIR)" LD_LIBRARY_PATH="$$stage$(LIBDIR)" PYTHONPATH=tests \
+		$(PYTHON) -m unittest test_g722_headroom test_spandsp_receive_headroom; \
 	$(CC) -std=c11 -Wall -Wextra -Werror -I"$$stage$(PREFIX)/include/rptadv-codec" \
 		tests/abi_header_smoke.c -L"$$stage$(LIBDIR)" -lrptadv_codec_g711 \
 		-o "$$stage/abi-header-smoke"; \

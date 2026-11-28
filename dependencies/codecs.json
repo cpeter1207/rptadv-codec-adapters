@@ -54,7 +54,7 @@
       "sha256": "cc053ac67e8ac4bb992f258fd94f275a7872df959f6a87763965feabfdcc9465",
       "license_evidence": ["spandsp-0.0.6/COPYING", "src/g726.c, src/g722.c and LPC10 source: LGPL-2.1"],
       "gpl2_compatible_reviewed": true,
-      "build_flags": ["dynamic libspandsp.so.2", "G726 32000 linear LEFT/RIGHT packing", "G722 64000 options=0", "LPC10 error_correction=1"],
+      "build_flags": ["dynamic libspandsp.so.2", "G726 32000 linear LEFT/RIGHT packing", "G722 64000 options=0", "librptadv_spandsp_decode.so.1 supplies float G722/G726/LPC10 decode", "LPC10 error_correction=1"],
       "formats": ["g726aal2", "g726", "g722", "lpc10"],
       "fixture_sources": ["Asterisk 20.21.0 G726/G722/LPC10 codecs and sample frames"]
     },

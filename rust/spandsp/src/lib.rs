@@ -1,6 +1,6 @@
 //! G.726 packing variants, G.722 and LPC10 through released dynamic SpanDSP.
-//! PCM is converted only at the backend's S16 boundary. Native decoder behavior
-//! is preserved; this adapter adds no resampling or custom PLC.
+//! Receive retains reconstructed float headroom through the shared decoder.
+//! Encode converts to signed PCM only for the native SpanDSP API.
 #![deny(unsafe_op_in_unsafe_fn)]
 use rptadv_codec_contract::{Config, DecodeSpan, Descriptor, Mode, Profile, Status};
 use rptadv_codec_provider::Backend;
@@ -15,19 +15,40 @@ unsafe extern "C" {
     fn g726_init(state: *mut c_void, rate: c_int, coding: c_int, packing: c_int) -> *mut c_void;
     fn g726_free(state: *mut c_void) -> c_int;
     fn g726_encode(state: *mut c_void, out: *mut u8, input: *const i16, frames: c_int) -> c_int;
-    fn g726_decode(state: *mut c_void, out: *mut i16, input: *const u8, bytes: c_int) -> c_int;
     fn g722_encode_init(state: *mut c_void, rate: c_int, options: c_int) -> *mut c_void;
     fn g722_encode_free(state: *mut c_void) -> c_int;
     fn g722_encode(state: *mut c_void, out: *mut u8, input: *const i16, frames: c_int) -> c_int;
-    fn g722_decode_init(state: *mut c_void, rate: c_int, options: c_int) -> *mut c_void;
-    fn g722_decode_free(state: *mut c_void) -> c_int;
-    fn g722_decode(state: *mut c_void, out: *mut i16, input: *const u8, bytes: c_int) -> c_int;
     fn lpc10_encode_init(state: *mut c_void, correction: c_int) -> *mut c_void;
     fn lpc10_encode_free(state: *mut c_void) -> c_int;
     fn lpc10_encode(state: *mut c_void, out: *mut u8, input: *const i16, frames: c_int) -> c_int;
-    fn lpc10_decode_init(state: *mut c_void, correction: c_int) -> *mut c_void;
-    fn lpc10_decode_free(state: *mut c_void) -> c_int;
-    fn lpc10_decode(state: *mut c_void, out: *mut i16, input: *const u8, bytes: c_int) -> c_int;
+}
+
+#[link(name = "rptadv_spandsp_decode")]
+unsafe extern "C" {
+    fn rptadv_g726_decoder_create(packing: c_int) -> *mut c_void;
+    fn rptadv_g726_decoder_destroy(state: *mut c_void);
+    fn rptadv_g726_decode_f32(
+        state: *mut c_void,
+        out: *mut f32,
+        input: *const u8,
+        bytes: c_int,
+    ) -> c_int;
+    fn rptadv_g722_decoder_create() -> *mut c_void;
+    fn rptadv_g722_decoder_destroy(state: *mut c_void);
+    fn rptadv_g722_decode_f32(
+        state: *mut c_void,
+        out: *mut f32,
+        input: *const u8,
+        bytes: c_int,
+    ) -> c_int;
+    fn rptadv_lpc10_decoder_create() -> *mut c_void;
+    fn rptadv_lpc10_decoder_destroy(state: *mut c_void);
+    fn rptadv_lpc10_decode_f32(
+        state: *mut c_void,
+        out: *mut f32,
+        input: *const u8,
+        bytes: c_int,
+    ) -> c_int;
 }
 
 static MODES: [Mode; 3] = [
@@ -62,12 +83,14 @@ struct Span {
 impl Span {
     fn new(profile: u32, encoder: bool) -> Result<Self, Status> {
         let state = unsafe {
-            match profile {
-                5 | 12 => g726_init(ptr::null_mut(), 32000, 0, if profile == 5 { 1 } else { 2 }),
-                13 if encoder => g722_encode_init(ptr::null_mut(), 64000, 0),
-                13 => g722_decode_init(ptr::null_mut(), 64000, 0),
-                8 if encoder => lpc10_encode_init(ptr::null_mut(), 1),
-                8 => lpc10_decode_init(ptr::null_mut(), 1),
+            let packing = if profile == 5 { 1 } else { 2 };
+            match (profile, encoder) {
+                (5 | 12, true) => g726_init(ptr::null_mut(), 32000, 0, packing),
+                (5 | 12, false) => rptadv_g726_decoder_create(packing),
+                (13, true) => g722_encode_init(ptr::null_mut(), 64000, 0),
+                (13, false) => rptadv_g722_decoder_create(),
+                (8, true) => lpc10_encode_init(ptr::null_mut(), 1),
+                (8, false) => rptadv_lpc10_decoder_create(),
                 _ => return Err(Status::Unsupported),
             }
         };
@@ -84,21 +107,18 @@ impl Drop for Span {
     fn drop(&mut self) {
         unsafe {
             match (self.profile, self.encoder) {
-                (5 | 12, _) => {
+                (5 | 12, true) => {
                     g726_free(self.state.as_ptr());
                 }
+                (5 | 12, false) => rptadv_g726_decoder_destroy(self.state.as_ptr()),
                 (13, true) => {
                     g722_encode_free(self.state.as_ptr());
                 }
-                (13, false) => {
-                    g722_decode_free(self.state.as_ptr());
-                }
+                (13, false) => rptadv_g722_decoder_destroy(self.state.as_ptr()),
                 (_, true) => {
                     lpc10_encode_free(self.state.as_ptr());
                 }
-                (_, false) => {
-                    lpc10_decode_free(self.state.as_ptr());
-                }
+                (_, false) => rptadv_lpc10_decoder_destroy(self.state.as_ptr()),
             }
         }
     }
@@ -183,36 +203,24 @@ impl Backend for Span {
         let chunk = if self.profile == 8 { 14 } else { 180 };
         let mut offset = 0;
         for frame in packet.chunks(chunk) {
-            let mut linear = [0i16; 360];
+            let expected = frame.len() / self.unit().1 * self.unit().0;
+            let output = &mut out[offset..offset + expected];
+            let decode = match self.profile {
+                5 | 12 => rptadv_g726_decode_f32,
+                13 => rptadv_g722_decode_f32,
+                _ => rptadv_lpc10_decode_f32,
+            };
             let decoded = unsafe {
-                match self.profile {
-                    5 | 12 => g726_decode(
-                        self.state.as_ptr(),
-                        linear.as_mut_ptr(),
-                        frame.as_ptr(),
-                        frame.len() as c_int,
-                    ),
-                    13 => g722_decode(
-                        self.state.as_ptr(),
-                        linear.as_mut_ptr(),
-                        frame.as_ptr(),
-                        frame.len() as c_int,
-                    ),
-                    _ => lpc10_decode(
-                        self.state.as_ptr(),
-                        linear.as_mut_ptr(),
-                        frame.as_ptr(),
-                        frame.len() as c_int,
-                    ),
-                }
+                decode(
+                    self.state.as_ptr(),
+                    output.as_mut_ptr(),
+                    frame.as_ptr(),
+                    frame.len() as c_int,
+                )
             };
             let count = usize::try_from(decoded).map_err(|_| Status::Malformed)?;
-            let expected = frame.len() / self.unit().1 * self.unit().0;
             if count != expected {
                 return Err(Status::Failed);
-            }
-            for (&sample, target) in linear[..count].iter().zip(&mut out[offset..offset + count]) {
-                *target = f32::from(sample) / 32768.0;
             }
             offset += count;
         }

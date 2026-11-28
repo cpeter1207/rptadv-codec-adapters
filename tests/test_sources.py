@@ -12,7 +12,9 @@ class Sources(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text()
         self.assertIn("COVERAGE_EXCLUDE ?= a^", makefile)
         self.assertIn("coverage-foundations:", makefile)
-        self.assertIn('"$(COVERAGE_EXCLUDE)|released_adpcm[.]inc"', makefile)
+        self.assertIn(
+            '"$(COVERAGE_EXCLUDE)|released_adpcm[.]inc|/build/external/"', makefile
+        )
 
     def test_coverage_runs_external_tests_against_instrumented_providers(self):
         coverage = (
@@ -41,6 +43,7 @@ class Sources(unittest.TestCase):
             "RPTADV_CODEC_NATIVE_TEST_DIR",
             "-object=$(CURDIR)/build/coverage/native/ffmpeg-fault-smoke",
             "-object=$(CURDIR)/build/coverage/backends/lib/librptadv_dialogic.so.1",
+            "-object=$(CURDIR)/build/coverage/backends/lib/librptadv_spandsp_decode.so.1",
         ]:
             self.assertIn(required, coverage)
 
