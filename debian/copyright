@@ -4,7 +4,7 @@ Source: https://github.com/cpeter1207/rptadv-codec-adapters
 
 Files: *
 Copyright: 2026 Chris Peterson
-License: GPL-2.0-only
+License: GPL-2.0-or-later
  On Debian systems the complete license is in
  /usr/share/common-licenses/GPL-2.
 
