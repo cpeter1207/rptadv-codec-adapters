@@ -1,7 +1,7 @@
 /** @file
  * @brief Host-free shared wrapper around the hash-pinned Asterisk Dialogic
  * primitive.
- * @copyright 2026 Chris Peterson; GPL-2.0-only. Upstream notice retained at
+ * @copyright 2026 Chris Peterson; GPL-2.0-or-later. Upstream notice retained at
  * build.
  */
 #include <stddef.h>

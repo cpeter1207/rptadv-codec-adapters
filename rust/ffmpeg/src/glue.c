@@ -1,7 +1,7 @@
 /** @file
  * @brief Opaque FFmpeg context and S16 frame access for the Rust G.723
  * provider.
- * @copyright 2026 Chris Peterson, GPL-2.0-only.
+ * @copyright 2026 Chris Peterson, GPL-2.0-or-later.
  */
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>

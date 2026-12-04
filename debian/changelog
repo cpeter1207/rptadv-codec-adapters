@@ -1,5 +1,6 @@
 rptadv-codec-adapters (0.1.0~alpha2-1.deb13) unstable; urgency=medium
 
+  * License first-party code under GPL-2.0-or-later and publish image release metadata.
   * Report decode provenance for audited packet audio on the existing ABI.
   * Preserve receive headroom in the Speex and SpanDSP providers.
 
