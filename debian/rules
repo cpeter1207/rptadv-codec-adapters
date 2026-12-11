@@ -1,5 +1,15 @@
 #!/usr/bin/make -f
 
+# Keep package debug and diagnostic paths independent of the checkout.
+export RPTADV_CODEC_SOURCE_PREFIX := /usr/src/rptadv-codec-adapters
+rust_path_map := --remap-path-prefix=$(CURDIR)=$(RPTADV_CODEC_SOURCE_PREFIX)
+ifeq ($(origin CARGO_ENCODED_RUSTFLAGS),undefined)
+override export RUSTFLAGS := $(if $(RUSTFLAGS),$(RUSTFLAGS) )$(rust_path_map)
+else
+rust_separator := $(shell printf '\037')
+override export CARGO_ENCODED_RUSTFLAGS := $(if $(CARGO_ENCODED_RUSTFLAGS),$(CARGO_ENCODED_RUSTFLAGS)$(rust_separator))$(rust_path_map)
+endif
+
 %:
 	dh $@
 

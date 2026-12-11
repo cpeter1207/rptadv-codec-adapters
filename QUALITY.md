@@ -11,3 +11,9 @@ line/branch coverage on amd64 only. Test code is not production coverage.
 Workflow implementations live in `rptadv-shared-library-workflows`. Ordinary
 pushes run fast checks; only a validated main revision can be released. Debian
 12 packages and live node changes require separate explicit authorization.
+
+Debian package builds normalize compiler source paths under
+`/usr/src/rptadv-codec-adapters`, with stable `vendor/<backend>` paths for
+bundled native sources. Debuggers can map this prefix to the matching source
+checkout. Regular development and coverage builds retain their original
+source paths.
