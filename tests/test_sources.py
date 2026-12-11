@@ -1,8 +1,12 @@
 """Reject incomplete source evidence before building codec providers."""
 
 import json
+import os
+import runpy
+import subprocess
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,6 +50,66 @@ class Sources(unittest.TestCase):
             "-object=$(CURDIR)/build/coverage/backends/lib/librptadv_spandsp_decode.so.1",
         ]:
             self.assertIn(required, coverage)
+
+    def test_debian_cargo_path_mapping_preserves_the_active_flags(self):
+        """Debian rules add one flag in Cargo's active input channel."""
+        probe = """print-pkg-flags:
+	@python3 -c 'import json, os; print(json.dumps([os.getenv(k) for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RPTADV_CODEC_SOURCE_PREFIX")]))'"""
+        prefix = "/usr/src/rptadv-codec-adapters"
+        mapping = f"--remap-path-prefix={ROOT}={prefix}"
+        common = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+        for flags, expected in [
+            ({}, [mapping, None, prefix]),
+            ({"RUSTFLAGS": "-Dwarnings"}, [f"-Dwarnings {mapping}", None, prefix]),
+            (
+                {"RUSTFLAGS": "-Dwarnings", "CARGO_ENCODED_RUSTFLAGS": ""},
+                ["-Dwarnings", mapping, prefix],
+            ),
+            (
+                {
+                    "RUSTFLAGS": "-Dwarnings",
+                    "CARGO_ENCODED_RUSTFLAGS": "-C\x1flink-arg=-Wl,--as-needed",
+                },
+                ["-Dwarnings", f"-C\x1flink-arg=-Wl,--as-needed\x1f{mapping}", prefix],
+            ),
+        ]:
+            with self.subTest(flags=flags):
+                actual = subprocess.check_output(
+                    [
+                        "make",
+                        "-f",
+                        "debian/rules",
+                        f"--eval={probe}",
+                        "print-pkg-flags",
+                    ],
+                    cwd=ROOT,
+                    env={**common, **flags},
+                    text=True,
+                )
+                self.assertEqual(json.loads(actual.splitlines()[-1]), expected)
+
+    def test_cmake_path_mapping_is_package_and_backend_specific(self):
+        """Only the affected native backends receive package source maps."""
+        environment = runpy.run_path(ROOT / "packaging/external/build.py")[
+            "cmake_environment"
+        ]
+        prefix = "/usr/src/rptadv-codec-adapters"
+        for backend in ("bcg729", "dialogic", "spandsp", "ilbc"):
+            with self.subTest(backend=backend):
+                temporary = ROOT / f"build/external/{backend}.changing"
+                with patch.dict(os.environ, {"CFLAGS": "-O2"}, clear=True):
+                    self.assertIsNone(environment(temporary, backend))
+                    os.environ["RPTADV_CODEC_SOURCE_PREFIX"] = prefix
+                    actual = environment(temporary, backend)
+                    if backend == "ilbc":
+                        self.assertIsNone(actual)
+                    else:
+                        self.assertEqual(
+                            actual["CFLAGS"],
+                            f"-O2 -ffile-prefix-map={ROOT}={prefix} "
+                            f"-ffile-prefix-map={temporary}={prefix}/vendor/{backend}",
+                        )
+                    self.assertEqual(os.environ["CFLAGS"], "-O2")
 
     def test_sources_are_released_compatible_and_complete(self):
         """A missing pin or unaudited license must block provider builds."""

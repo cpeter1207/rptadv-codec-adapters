@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -48,6 +49,25 @@ def archive_for(record, supplied, cache):
                 temporary.unlink(missing_ok=True)
     verify(archive, record["sha256"])
     return archive
+
+
+def cmake_environment(temporary: Path, backend: str) -> dict[str, str] | None:
+    """Map Debian source paths without changing flags in developer builds."""
+    prefix = os.environ.get("RPTADV_CODEC_SOURCE_PREFIX")
+    if not prefix or backend not in {"bcg729", "dialogic", "spandsp"}:
+        return None
+
+    environment = dict(os.environ)
+    # The backend directory is random even within a mapped checkout.
+    mappings = (
+        f"-ffile-prefix-map={ROOT}={prefix}",
+        f"-ffile-prefix-map={temporary}={prefix}/vendor/{backend}",
+    )
+    flags = shlex.join(mappings)
+    environment["CFLAGS"] = (
+        f"{environment['CFLAGS']} {flags}" if environment.get("CFLAGS") else flags
+    )
+    return environment
 
 
 def main():
@@ -121,6 +141,7 @@ def main():
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
             ],
+            env=cmake_environment(temporary, args.backend),
             check=True,
         )
         subprocess.run(
