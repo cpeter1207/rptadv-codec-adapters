@@ -194,7 +194,7 @@ dist: | build
 	git -c safe.directory=$(CURDIR) archive --format=tar --prefix=$(PACKAGE)-$(VERSION)/ HEAD | \
 		gzip -n > build/$(PACKAGE)-$(VERSION).tar.gz
 
-platform-verify: test install-check package-artifact-check
+platform-verify: test install-check release-packages
 
 clean:
 	$(CARGO) clean
