@@ -6,7 +6,8 @@ PREFIX ?= /usr
 MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 LIBDIR ?= $(PREFIX)/lib/$(MULTIARCH)
 DESTDIR ?=
-VERSION := 0.1.0-alpha2
+CLIENT_SDK := $(PREFIX)/share/rpt-advanced/sdk/codec-client
+VERSION := 0.1.0-alpha3
 PACKAGE := rptadv-codec-adapters
 BACKENDS := g711 pcm gsm opus speex spandsp bcg729 ilbc dialogic ffmpeg
 LIBRARIES := $(addprefix librptadv_codec_,$(BACKENDS))
@@ -101,6 +102,10 @@ install: all
 	done
 	install -D -m 0644 "$(RPTADV_CODEC_SPANDSP_LIBDIR)/../share/doc/rptadv-spandsp/copyright.upstream" $(DESTDIR)$(PREFIX)/share/doc/rptadv-spandsp/copyright.upstream
 	install -m 0644 include/rptadv_codec.h $(DESTDIR)$(PREFIX)/include/rptadv-codec/
+	install -d "$(DESTDIR)$(CLIENT_SDK)/src"
+	install -m 0644 rust/client/build.rs "$(DESTDIR)$(CLIENT_SDK)/"
+	install -m 0644 rust/client/src/*.rs "$(DESTDIR)$(CLIENT_SDK)/src/"
+	{ cat rust/client/Cargo.toml; printf '\n[workspace]\n'; awk '/^\[workspace[.]package\]/{ found=1 } found' Cargo.toml; } > "$(DESTDIR)$(CLIENT_SDK)/Cargo.toml"
 	sed -e 's|@PREFIX@|$(PREFIX)|' -e 's|@LIBDIR@|$(LIBDIR)|' rptadv_codec.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/rptadv_codec.pc
 
 install-check: all
@@ -170,6 +175,13 @@ package-artifact-check: package-check
 	for package in $$(sed -n 's/^Package: //p' debian/control); do \
 		dpkg-deb --extract build/"$$package"_*.deb "$$stage"; \
 	done; \
+	mkdir -p "$$stage/consumer/src"; \
+	printf '%s\n' '[package]' 'name = "codec-sdk-smoke"' 'version = "0.0.0"' 'edition = "2024"' \
+	  '[workspace]' '[dependencies]' "rptadv-codec-client = { path = \"$$stage$(CLIENT_SDK)\" }" > "$$stage/consumer/Cargo.toml"; \
+	cp Cargo.lock "$$stage/consumer/"; cp rust/client/tests/providers.rs "$$stage/consumer/src/lib.rs"; \
+	RPTADV_CODEC_INCLUDE="$$stage$(PREFIX)/include/rptadv-codec" RPTADV_CODEC_DIR="$$stage$(LIBDIR)" \
+	  LD_LIBRARY_PATH="$$stage$(LIBDIR):$$LD_LIBRARY_PATH" CARGO_TARGET_DIR="$(CURDIR)/target" \
+	  $(CARGO) test --offline --manifest-path "$$stage/consumer/Cargo.toml" --lib; \
 	for library in $(LIBRARIES); do \
 		readelf -d "$$stage$(LIBDIR)/$$library.so.1" | grep -F "$$library.so.1"; \
 	done; \
