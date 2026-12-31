@@ -7,5 +7,6 @@ jobs:
     uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@main
     with:
       code_ref: ${{ github.sha }}
+      retain_packages: true
       full: ${{ github.event_name != 'push' }}
       quality_image: ghcr.io/cpeter1207/rptadv-codecs-quality-debian13:latest
