@@ -86,11 +86,11 @@ class ReleaseArtifacts(unittest.TestCase):
             for name in expected:
                 self.assertEqual((staged / name).read_text(), name)
             with tarfile.open(
-                root / "build/rptadv-codec-adapters-0.1.0-alpha2.tar.gz"
+                root / "build/rptadv-codec-adapters-0.1.0-alpha3.tar.gz"
             ) as archive:
                 names = archive.getnames()
                 readme = archive.extractfile(
-                    "rptadv-codec-adapters-0.1.0-alpha2/README.md"
+                    "rptadv-codec-adapters-0.1.0-alpha3/README.md"
                 )
                 self.assertEqual(readme.read(), b"tracked source\n")
                 self.assertFalse(

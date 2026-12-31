@@ -47,3 +47,14 @@ packages declared in `debian/control`, excluding debug-symbol packages. The
 packages are extracted for SONAME checks and the existing public C ABI smoke
 before staging. The source-owned quality-image wrapper reuses the verified
 native codec environment.
+
+## Rust clients
+
+Install `librptadv-codec-dev` and use the packaged client from Cargo.
+
+```toml
+[dependencies]
+rptadv-codec-client = { path = "/usr/share/rpt-advanced/sdk/codec-client" }
+```
+
+The client uses the installed codec header and loads the selected versioned providers at runtime.
